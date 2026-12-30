@@ -1,0 +1,230 @@
+namespace dbtest.tests
+
+test "BSON encode and decode round-trip for all core types" {
+    let doc = dbtest.bson.BsonDoc.new()
+    doc.push_str("name", "blood-dbtest")
+    doc.push_i32("i32", -42i32)
+    doc.push_i64("i64", 9_000_000_000i64)
+    doc.push_f64("ok", 1.0)
+    doc.push_bool("active", true)
+    doc.push_null("nothing")
+    doc.push_binary("bin", 0u8, std.bytes.of_str("abc"))
+
+    let sub = dbtest.bson.BsonDoc.new()
+    sub.push_str("nested", "yes")
+    doc.push_doc("sub", move sub)
+
+    let arr: Vec<dbtest.bson.BsonVal> = Vec.new()
+    arr.push(dbtest.bson.BsonVal.Int32(1i32))
+    arr.push(dbtest.bson.BsonVal.Str("two"))
+    doc.push_array("list", move arr)
+
+    let encoded = dbtest.bson.encode_doc(doc)
+    let decoded = dbtest.bson.decode_doc(encoded.view_of())?
+
+    assert decoded.is_ok()
+    assert (decoded.get_str("name") ?? "") == "blood-dbtest"
+    assert (decoded.get_i64("i32") ?? 0i64) == -42i64
+    assert (decoded.get_i64("i64") ?? 0i64) == 9_000_000_000i64
+    assert (decoded.get_f64("ok") ?? 0.0) == 1.0
+    assert (decoded.get_bool("active") ?? false)
+    assert (decoded.get_array_len("list") ?? 0u64) == 2u64
+    let dec_sub = decoded.get_doc("sub")
+    assert dec_sub.is_some()
+    if dec_sub is .Some(sd) {
+        assert (sd.get_str("nested") ?? "") == "yes"
+    }
+    let dec_bin = decoded.get_binary("bin")
+    assert dec_bin.is_some()
+    if dec_bin is .Some(bv) {
+        assert bv.len() == 3u64
+        assert bv[0u64] == 97u8
+    }
+}
+
+test "MongoDB URI parser handles credentials, defaults, IPv6, and query options" {
+    let u1 = dbtest.uri.parse_mongo_uri("mongodb://127.0.0.1:27018/benchdb")?
+    assert u1.host == "127.0.0.1"
+    assert u1.port == 27018u16
+    assert u1.database == "benchdb"
+    assert !u1.has_auth
+    assert u1.redacted_display() == "mongodb://127.0.0.1:27018/benchdb"
+
+    let u2 = dbtest.uri.parse_mongo_uri("mongodb://alice:p%40ss%3A1@db.example.com/app?authSource=admin&connectTimeoutMS=2500&appName=ci")?
+    assert u2.host == "db.example.com"
+    assert u2.port == 27017u16
+    assert u2.database == "app"
+    assert u2.has_auth
+    assert u2.username == "alice"
+    assert u2.password == "p@ss:1"
+    assert u2.auth_source == "admin"
+    assert u2.connect_timeout_ms == 2500u64
+    assert u2.app_name == "ci"
+    assert u2.redacted_display() == "mongodb://alice:***@db.example.com:27017/app"
+
+    let u3 = dbtest.uri.parse_mongo_uri("mongodb://[::1]:27019/v6db")?
+    assert u3.host == "::1"
+    assert u3.port == 27019u16
+    assert u3.database == "v6db"
+
+    let bad = try dbtest.uri.parse_mongo_uri("http://localhost:27017")
+    assert bad.is_err()
+}
+
+test "SCRAM-SHA-256 challenge, proof, and server signature verification" {
+    let c_first = dbtest.scram.client_first_message("a=b,c", "nonce123")
+    assert c_first == "n,,n=a=3Db=2Cc,r=nonce123"
+
+    let salt_b64 = std.enc.base64_str(std.bytes.of_str("testsalt12345678").view_of(), std.enc.Base64.Standard)
+    let srv_first = "r=nonce123srv456,s=${salt_b64},i=100"
+    let step2 = dbtest.scram.compute_client_final("alice", "secret", "nonce123", srv_first)?
+    assert step2.client_final.starts_with("c=biws,r=nonce123srv456,p=")
+    assert step2.expected_server_sig.len() == 32u64
+
+    let good_v = "v=${std.enc.base64_str(step2.expected_server_sig.view_of(), std.enc.Base64.Standard)}"
+    dbtest.scram.verify_server_final(good_v, step2.expected_server_sig)?
+
+    let bad_v = try dbtest.scram.verify_server_final("v=AAAA", step2.expected_server_sig)
+    assert bad_v.is_err()
+}
+
+test "latency stats percentiles and SLA threshold verification" {
+    let lats: Vec<u64> = Vec.new()
+    let i: u64 = 1u64
+    while i <= 100u64 {
+        lats.push(i * 1_000_000u64) // 1ms..100ms
+        i = i + 1u64
+    }
+    let res = dbtest.stats.summarize("test_op", "desc", 100u64, 0u64, 1_000_000_000u64, move lats)
+    assert res.ops == 100u64
+    assert res.ops_per_sec == 100.0
+    assert res.min_ms == 1.0
+    assert res.max_ms == 100.0
+    assert res.p50_ms >= 50.0 && res.p50_ms <= 51.0
+    assert res.p99_ms >= 99.0 && res.p99_ms <= 100.0
+
+    dbtest.stats.apply_sla(mut res, 50.0, 120.0)
+    assert res.passed
+    dbtest.stats.apply_sla(mut res, 50.0, 50.0)
+    assert !res.passed
+}
+
+// ---------- In-Process Loopback Mock MongoDB Wire Protocol (OP_MSG) Server ----------
+
+priv fn mock_read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Net } {
+    while buf.len() < want {
+        let need = want - buf.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, need)?
+        } catch {
+            _ => return false
+        }
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    while true {
+        let hdr = std.bytes.Bytes.new()
+        if !mock_read_exact(fd, mut hdr, 4u64) { return }
+        let msg_len = try { dbtest.bson.read_i32_le(hdr.view_of(), 0u64)? } catch { _ => return }
+        if msg_len < 26i32 { return }
+        if !mock_read_exact(fd, mut hdr, msg_len.to_u64()) { return }
+        let (req_id, _, req) = try { dbtest.mongo.decode_op_msg_frame(hdr.view_of())? } catch { _ => return }
+
+        let resp = dbtest.bson.BsonDoc.new()
+        resp.push_f64("ok", 1.0)
+        if req.get_i64("hello").is_some() {
+            resp.push_bool("isWritablePrimary", true)
+            resp.push_i32("maxWireVersion", 21i32)
+            resp.push_i32("maxBsonObjectSize", 16_777_216i32)
+            resp.push_i32("maxWriteBatchSize", 100_000i32)
+        } else if req.get_str("insert").is_some() {
+            let n = (req.get_array_len("documents") ?? 0u64).to_i32()
+            resp.push_i32("n", n)
+        } else if req.get_str("find").is_some() || req.get_str("aggregate").is_some() {
+            let batch: Vec<dbtest.bson.BsonVal> = Vec.new()
+            let row = dbtest.bson.BsonDoc.new()
+            row.push_i64("_id", 1i64)
+            row.push_i64("score", 99i64)
+            batch.push(dbtest.bson.BsonVal.Doc(move row))
+            let cur = dbtest.bson.BsonDoc.new()
+            cur.push_i64("id", 0i64)
+            cur.push_array("firstBatch", move batch)
+            resp.push_doc("cursor", move cur)
+        } else if req.get_str("update").is_some() {
+            resp.push_i32("n", 1i32)
+            resp.push_i32("nModified", 1i32)
+        } else if req.get_str("delete").is_some() {
+            resp.push_i32("n", 1i32)
+        }
+
+        let wire = dbtest.mongo.encode_op_msg(req_id + 1000i32, req_id, resp)
+        let sent = try {
+            std.sys.Net.send(fd, wire.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !sent { return }
+    }
+}
+
+test "end-to-end full 10-benchmark suite against loopback mock MongoDB wire server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let u = dbtest.uri.parse_mongo_uri("mongodb://127.0.0.1:${port}/mockdb")?
+        let cfg = dbtest.benchmarks.BenchConfig.defaults()
+        cfg.ops = 12u64
+        cfg.batch_size = 6u64
+        cfg.workers = 2u64
+        cfg.payload_bytes = 64u64
+
+        // Expected connections: 1 main client + 2 concurrent worker clients = 3 connections
+        let rep_res = scope {
+            let s1 = fork {
+                let c = std.sys.Net.accept(listener)?
+                mock_handle_conn(move c)
+            }
+            let s2 = fork {
+                let c = std.sys.Net.accept(listener)?
+                mock_handle_conn(move c)
+            }
+            let s3 = fork {
+                let c = std.sys.Net.accept(listener)?
+                mock_handle_conn(move c)
+            }
+
+            let r = try dbtest.benchmarks.run_suite(u, cfg)
+            if r.is_err() {
+                std.tasks.Task.cancel(move s1)
+                std.tasks.Task.cancel(move s2)
+                std.tasks.Task.cancel(move s3)
+            } else {
+                let _ = std.tasks.Task.join(move s1)
+                let _ = std.tasks.Task.join(move s2)
+                let _ = std.tasks.Task.join(move s3)
+            }
+            r
+        }
+        let rep = rep_res?
+
+        assert rep.all_passed
+        assert rep.results.len() == 10u64
+        assert rep.server_info.max_wire_version == 21i64
+        assert rep.results[0u64].name == "ping_rtt"
+        assert rep.results[2u64].name == "insert_bulk"
+        assert rep.results[8u64].name == "mixed_concurrent"
+        assert rep.results[9u64].name == "delete_single"
+
+        // Verify JSON report is well-formed
+        let json = dbtest.report.format_json(rep)
+        assert json.contains("\"passed\": true")
+        assert json.contains("\"mixed_concurrent\"")
+    }
+}

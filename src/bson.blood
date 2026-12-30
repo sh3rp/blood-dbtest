@@ -1,0 +1,482 @@
+namespace dbtest.bson
+
+@derive(Eq, Show)
+pub struct BsonError {
+    msg: str,
+}
+
+pub enum BsonVal {
+    Double(f64),
+    Str(str),
+    Doc(BsonDoc),
+    Array(Vec<BsonVal>),
+    Binary { subtype: u8, data: Vec<u8> },
+    ObjectId(Vec<u8>),
+    Bool(bool),
+    UtcDatetime(i64),
+    Null,
+    Int32(i32),
+    Timestamp(u64),
+    Int64(i64),
+}
+
+pub struct BsonField {
+    key: str,
+    val: BsonVal,
+}
+
+pub struct BsonDoc {
+    fields: Vec<BsonField>,
+}
+
+pub fn BsonDoc.new() -> BsonDoc {
+    BsonDoc { fields: Vec.new() }
+}
+
+pub fn BsonDoc.push(mut d: BsonDoc, key: str, move val: BsonVal) {
+    d.fields.push(BsonField { key: key.clone(), val: move val })
+}
+
+pub fn BsonDoc.push_str(mut d: BsonDoc, key: str, val: str) {
+    d.push(key, BsonVal.Str(val.clone()))
+}
+
+pub fn BsonDoc.push_i32(mut d: BsonDoc, key: str, val: i32) {
+    d.push(key, BsonVal.Int32(val))
+}
+
+pub fn BsonDoc.push_i64(mut d: BsonDoc, key: str, val: i64) {
+    d.push(key, BsonVal.Int64(val))
+}
+
+pub fn BsonDoc.push_f64(mut d: BsonDoc, key: str, val: f64) {
+    d.push(key, BsonVal.Double(val))
+}
+
+pub fn BsonDoc.push_bool(mut d: BsonDoc, key: str, val: bool) {
+    d.push(key, BsonVal.Bool(val))
+}
+
+pub fn BsonDoc.push_null(mut d: BsonDoc, key: str) {
+    d.push(key, BsonVal.Null)
+}
+
+pub fn BsonDoc.push_doc(mut d: BsonDoc, key: str, move sub: BsonDoc) {
+    d.push(key, BsonVal.Doc(move sub))
+}
+
+pub fn BsonDoc.push_array(mut d: BsonDoc, key: str, move items: Vec<BsonVal>) {
+    d.push(key, BsonVal.Array(move items))
+}
+
+pub fn BsonDoc.push_binary(mut d: BsonDoc, key: str, subtype: u8, move data: Vec<u8>) {
+    d.push(key, BsonVal.Binary { subtype: subtype, data: move data })
+}
+
+// ---------- Field Lookup Helpers ----------
+
+pub fn BsonDoc.get_str(d: BsonDoc, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            if d.fields[i].val is BsonVal.Str(s) {
+                return .Some(s.clone())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.get_i64(d: BsonDoc, key: str) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            return match d.fields[i].val {
+                BsonVal.Int64(v) => .Some(v),
+                BsonVal.Int32(v) => .Some(v.to_i64()),
+                BsonVal.Double(v) => .Some(v.to_i64()),
+                _ => .None,
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.get_f64(d: BsonDoc, key: str) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            return match d.fields[i].val {
+                BsonVal.Double(v) => .Some(v),
+                BsonVal.Int64(v) => .Some(v.to_f64()),
+                BsonVal.Int32(v) => .Some(v.to_f64()),
+                _ => .None,
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.get_bool(d: BsonDoc, key: str) -> Option<bool> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            if d.fields[i].val is BsonVal.Bool(b) {
+                return .Some(b)
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.get_binary(d: BsonDoc, key: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            if d.fields[i].val is BsonVal.Binary { subtype: _, data } {
+                return .Some(data.clone())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.get_doc(d: BsonDoc, key: str) -> Option<BsonDoc> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            if d.fields[i].val is BsonVal.Doc(sub) {
+                return .Some(sub.clone())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.get_array_len(d: BsonDoc, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < d.fields.len() {
+        if d.fields[i].key == key {
+            if d.fields[i].val is BsonVal.Array(arr) {
+                return .Some(arr.len())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn BsonDoc.is_ok(d: BsonDoc) -> bool {
+    let ok_f = d.get_f64("ok") ?? 0.0
+    ok_f >= 0.5
+}
+
+// ---------- Little-Endian Helpers ----------
+
+pub fn read_u32_le(bs: [u8], off: u64) -> u32 fails { BsonError } {
+    if off + 4u64 > bs.len() {
+        fail BsonError { msg: "unexpected EOF reading u32" }
+    }
+    let b0 = bs[off].to_u32()
+    let b1 = bs[off + 1u64].to_u32()
+    let b2 = bs[off + 2u64].to_u32()
+    let b3 = bs[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_i32_le(bs: [u8], off: u64) -> i32 fails { BsonError } {
+    read_u32_le(bs, off)?.to_i32()
+}
+
+pub fn read_u64_le(bs: [u8], off: u64) -> u64 fails { BsonError } {
+    if off + 8u64 > bs.len() {
+        fail BsonError { msg: "unexpected EOF reading u64" }
+    }
+    let lo = read_u32_le(bs, off)?.to_u64()
+    let hi = read_u32_le(bs, off + 4u64)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn read_i64_le(bs: [u8], off: u64) -> i64 fails { BsonError } {
+    read_u64_le(bs, off)?.to_i64()
+}
+
+priv fn push_cstring(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn encode_element(mut out: std.bytes.Bytes, key: str, val: BsonVal) {
+    match val {
+        BsonVal.Double(v) => {
+            out.push_byte(0x01u8)
+            push_cstring(mut out, key)
+            out.push_u64_le(std.f64.to_bits(v))
+        }
+        BsonVal.Str(s) => {
+            out.push_byte(0x02u8)
+            push_cstring(mut out, key)
+            let sb = std.bytes.of_str(s)
+            out.push_u32_le((sb.len() + 1u64).to_u32())
+            out.push_bytes(sb.view_of())
+            out.push_byte(0u8)
+        }
+        BsonVal.Doc(sub) => {
+            out.push_byte(0x03u8)
+            push_cstring(mut out, key)
+            encode_doc_into(mut out, sub)
+        }
+        BsonVal.Array(items) => {
+            out.push_byte(0x04u8)
+            push_cstring(mut out, key)
+            let start = out.len()
+            out.push_u32_le(0u32)
+            let i: u64 = 0u64
+            while i < items.len() {
+                encode_element(mut out, "${i}", items[i])
+                i = i + 1u64
+            }
+            out.push_byte(0u8)
+            let total = (out.len() - start).to_u32()
+            out.put_u32_le(start, total)
+        }
+        BsonVal.Binary { subtype, data } => {
+            out.push_byte(0x05u8)
+            push_cstring(mut out, key)
+            out.push_u32_le(data.len().to_u32())
+            out.push_byte(subtype)
+            out.push_bytes(data.view_of())
+        }
+        BsonVal.ObjectId(raw) => {
+            out.push_byte(0x07u8)
+            push_cstring(mut out, key)
+            let i: u64 = 0u64
+            while i < 12u64 {
+                let b = if i < raw.len() { raw[i] } else { 0u8 }
+                out.push_byte(b)
+                i = i + 1u64
+            }
+        }
+        BsonVal.Bool(b) => {
+            out.push_byte(0x08u8)
+            push_cstring(mut out, key)
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        }
+        BsonVal.UtcDatetime(ms) => {
+            out.push_byte(0x09u8)
+            push_cstring(mut out, key)
+            out.push_u64_le(ms.to_u64())
+        }
+        BsonVal.Null => {
+            out.push_byte(0x0Au8)
+            push_cstring(mut out, key)
+        }
+        BsonVal.Int32(v) => {
+            out.push_byte(0x10u8)
+            push_cstring(mut out, key)
+            out.push_u32_le(v.to_u32())
+        }
+        BsonVal.Timestamp(v) => {
+            out.push_byte(0x11u8)
+            push_cstring(mut out, key)
+            out.push_u64_le(v)
+        }
+        BsonVal.Int64(v) => {
+            out.push_byte(0x12u8)
+            push_cstring(mut out, key)
+            out.push_u64_le(v.to_u64())
+        }
+    }
+}
+
+pub fn encode_doc_into(mut out: std.bytes.Bytes, doc: BsonDoc) {
+    let start = out.len()
+    out.push_u32_le(0u32)
+    let i: u64 = 0u64
+    while i < doc.fields.len() {
+        encode_element(mut out, doc.fields[i].key, doc.fields[i].val)
+        i = i + 1u64
+    }
+    out.push_byte(0u8)
+    let total = (out.len() - start).to_u32()
+    out.put_u32_le(start, total)
+}
+
+pub fn encode_doc(doc: BsonDoc) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    encode_doc_into(mut out, doc)
+    out
+}
+
+// ---------- Decoder ----------
+
+priv fn read_cstring(bs: [u8], mut off: u64, limit: u64) -> str fails { BsonError } {
+    let start = off
+    while off < limit && bs[off] != 0u8 {
+        off = off + 1u64
+    }
+    if off >= limit {
+        fail BsonError { msg: "unterminated BSON cstring" }
+    }
+    let slice_v: Vec<u8> = Vec.new()
+    let i = start
+    while i < off {
+        slice_v.push(bs[i])
+        i = i + 1u64
+    }
+    off = off + 1u64
+    let s = try { std.text.from_utf8(slice_v)? } catch { std.Malformed { .. } => fail BsonError { msg: "invalid UTF-8 in BSON cstring" } }
+    s
+}
+
+priv fn decode_value(bs: [u8], tag: u8, mut off: u64, limit: u64) -> BsonVal fails { BsonError } {
+    if tag == 0x01u8 {
+        let bits = read_u64_le(bs, off)?
+        off = off + 8u64
+        return BsonVal.Double(std.f64.from_bits(bits))
+    }
+    if tag == 0x02u8 || tag == 0x0Du8 || tag == 0x0Eu8 {
+        let slen_i = read_i32_le(bs, off)?
+        off = off + 4u64
+        if slen_i < 1i32 || off + slen_i.to_u64() > limit {
+            fail BsonError { msg: "invalid BSON string length" }
+        }
+        let n = (slen_i - 1i32).to_u64()
+        let v: Vec<u8> = Vec.new()
+        let i: u64 = 0u64
+        while i < n {
+            v.push(bs[off + i])
+            i = i + 1u64
+        }
+        off = off + slen_i.to_u64()
+        let s = try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => fail BsonError { msg: "invalid UTF-8 in BSON string" } }
+        return BsonVal.Str(s)
+    }
+    if tag == 0x03u8 {
+        let (sub, next_off) = decode_doc_at(bs, off)?
+        off = next_off
+        return BsonVal.Doc(move sub)
+    }
+    if tag == 0x04u8 {
+        let (sub, next_off) = decode_doc_at(bs, off)?
+        off = next_off
+        let items: Vec<BsonVal> = Vec.new()
+        let i: u64 = 0u64
+        while i < sub.fields.len() {
+            items.push(sub.fields[i].val.clone())
+            i = i + 1u64
+        }
+        return BsonVal.Array(move items)
+    }
+    if tag == 0x05u8 {
+        let blen_i = read_i32_le(bs, off)?
+        off = off + 4u64
+        if blen_i < 0i32 || off + 1u64 + blen_i.to_u64() > limit {
+            fail BsonError { msg: "invalid BSON binary length" }
+        }
+        let subtype = bs[off]
+        off = off + 1u64
+        let n = blen_i.to_u64()
+        let data: Vec<u8> = Vec.new()
+        let i: u64 = 0u64
+        while i < n {
+            data.push(bs[off + i])
+            i = i + 1u64
+        }
+        off = off + n
+        return BsonVal.Binary { subtype: subtype, data: move data }
+    }
+    if tag == 0x06u8 || tag == 0x0Au8 || tag == 0xFFu8 || tag == 0x7Fu8 {
+        return BsonVal.Null
+    }
+    if tag == 0x07u8 {
+        if off + 12u64 > limit { fail BsonError { msg: "truncated ObjectId" } }
+        let oid: Vec<u8> = Vec.new()
+        let i: u64 = 0u64
+        while i < 12u64 {
+            oid.push(bs[off + i])
+            i = i + 1u64
+        }
+        off = off + 12u64
+        return BsonVal.ObjectId(move oid)
+    }
+    if tag == 0x08u8 {
+        if off + 1u64 > limit { fail BsonError { msg: "truncated Bool" } }
+        let b = bs[off] != 0u8
+        off = off + 1u64
+        return BsonVal.Bool(b)
+    }
+    if tag == 0x09u8 {
+        let ms = read_i64_le(bs, off)?
+        off = off + 8u64
+        return BsonVal.UtcDatetime(ms)
+    }
+    if tag == 0x0Bu8 {
+        // Regex: two cstrings
+        let _ = read_cstring(bs, mut off, limit)?
+        let _ = read_cstring(bs, mut off, limit)?
+        return BsonVal.Null
+    }
+    if tag == 0x10u8 {
+        let v = read_i32_le(bs, off)?
+        off = off + 4u64
+        return BsonVal.Int32(v)
+    }
+    if tag == 0x11u8 {
+        let v = read_u64_le(bs, off)?
+        off = off + 8u64
+        return BsonVal.Timestamp(v)
+    }
+    if tag == 0x12u8 {
+        let v = read_i64_le(bs, off)?
+        off = off + 8u64
+        return BsonVal.Int64(v)
+    }
+    if tag == 0x13u8 {
+        if off + 16u64 > limit { fail BsonError { msg: "truncated Decimal128" } }
+        off = off + 16u64
+        return BsonVal.Null
+    }
+    fail BsonError { msg: "unsupported BSON element tag: ${tag}" }
+}
+
+pub fn decode_doc_at(bs: [u8], start: u64) -> (BsonDoc, u64) fails { BsonError } {
+    let size_i = read_i32_le(bs, start)?
+    if size_i < 5i32 {
+        fail BsonError { msg: "invalid BSON document size: ${size_i}" }
+    }
+    let end = start + size_i.to_u64()
+    if end > bs.len() {
+        fail BsonError { msg: "truncated BSON document" }
+    }
+    if bs[end - 1u64] != 0u8 {
+        fail BsonError { msg: "missing BSON document terminator" }
+    }
+    let doc = BsonDoc.new()
+    let off = start + 4u64
+    let body_end = end - 1u64
+    while off < body_end {
+        let tag = bs[off]
+        off = off + 1u64
+        let key = read_cstring(bs, mut off, body_end)?
+        let val = decode_value(bs, tag, mut off, body_end)?
+        doc.push(key, move val)
+    }
+    (doc, end)
+}
+
+pub fn decode_doc(bs: [u8]) -> BsonDoc fails { BsonError } {
+    let (doc, _) = decode_doc_at(bs, 0u64)?
+    doc
+}

@@ -1,0 +1,6 @@
+# Blood build cache & compiled binaries
+.blood/
+bin/
+
+# macOS metadata
+.DS_Store

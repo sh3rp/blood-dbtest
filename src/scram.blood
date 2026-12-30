@@ -1,0 +1,139 @@
+namespace dbtest.scram
+
+@derive(Eq, Show)
+pub struct ScramError {
+    msg: str,
+}
+
+pub struct ScramStep2 {
+    client_final: str,
+    expected_server_sig: Vec<u8>,
+}
+
+pub fn escape_username(user: str) -> str {
+    let a = user.replace("=", "=3D")
+    a.replace(",", "=2C")
+}
+
+pub fn client_first_bare(user: str, nonce: str) -> str {
+    let esc = escape_username(user)
+    "n=${esc},r=${nonce}"
+}
+
+pub fn client_first_message(user: str, nonce: str) -> str {
+    "n,,${client_first_bare(user, nonce)}"
+}
+
+priv fn sha256_vec(data: [u8]) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let arr = h.finish()
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(arr[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn hmac_vec(key: [u8], data: [u8]) -> Vec<u8> {
+    let arr = std.crypto.hmac_sha256(key, data)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(arr[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn xor_32(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(a[i] ^ b[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn compute_client_final(
+    user: str,
+    password: str,
+    client_nonce: str,
+    server_first: str
+) -> ScramStep2 fails { ScramError } {
+    let srv_nonce = ""
+    let salt_b64 = ""
+    let iter_str = ""
+
+    let parts = server_first.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p.starts_with("r=") { srv_nonce = p[2u64..p.len()].clone() }
+        else if p.starts_with("s=") { salt_b64 = p[2u64..p.len()].clone() }
+        else if p.starts_with("i=") { iter_str = p[2u64..p.len()].clone() }
+        i = i + 1u64
+    }
+    if srv_nonce.is_empty() || !srv_nonce.starts_with(client_nonce) {
+        fail ScramError { msg: "invalid server nonce in SCRAM-SHA-256 challenge" }
+    }
+    let iterations = try { std.num.parse_u64(iter_str)? } catch {
+        std.Malformed { .. } => fail ScramError { msg: "invalid SCRAM iteration count" }
+        std.Overflow { .. } => fail ScramError { msg: "SCRAM iteration count overflow" }
+    }
+    if iterations == 0u64 || iterations > 500_000u64 {
+        fail ScramError { msg: "SCRAM iteration count out of range: ${iterations}" }
+    }
+    let salt = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(salt_b64).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail ScramError { msg: "invalid base64 salt in SCRAM challenge" }
+    }
+
+    let salted_pw = try {
+        std.crypto.pbkdf2_hmac_sha256(
+            std.bytes.of_str(password).view_of(),
+            salt.view_of(),
+            iterations.to_u32(),
+            32u64
+        )?
+    } catch {
+        e => fail ScramError { msg: "PBKDF2 error: $e" }
+    }
+
+    let client_key = hmac_vec(salted_pw.view_of(), std.bytes.of_str("Client Key").view_of())
+    let stored_key = sha256_vec(client_key.view_of())
+    let server_key = hmac_vec(salted_pw.view_of(), std.bytes.of_str("Server Key").view_of())
+
+    let c_first_bare = client_first_bare(user, client_nonce)
+    let c_final_no_proof = "c=biws,r=${srv_nonce}"
+    let auth_msg = "${c_first_bare},${server_first},${c_final_no_proof}"
+    let auth_bytes = std.bytes.of_str(auth_msg)
+
+    let client_sig = hmac_vec(stored_key.view_of(), auth_bytes.view_of())
+    let proof = xor_32(client_key, client_sig)
+    let proof_b64 = std.enc.base64_str(proof.view_of(), std.enc.Base64.Standard)
+    let server_sig = hmac_vec(server_key.view_of(), auth_bytes.view_of())
+
+    ScramStep2 {
+        client_final: "${c_final_no_proof},p=${proof_b64}",
+        expected_server_sig: server_sig,
+    }
+}
+
+pub fn verify_server_final(server_final: str, expected_sig: Vec<u8>) fails { ScramError } {
+    if server_final.starts_with("e=") {
+        fail ScramError { msg: "server rejected SCRAM auth: ${server_final}" }
+    }
+    if !server_final.starts_with("v=") {
+        fail ScramError { msg: "missing server signature in SCRAM final response" }
+    }
+    let got_b64 = server_final[2u64..server_final.len()].clone()
+    let expected_b64 = std.enc.base64_str(expected_sig.view_of(), std.enc.Base64.Standard)
+    if got_b64 != expected_b64 {
+        fail ScramError { msg: "SCRAM-SHA-256 server signature verification failed" }
+    }
+}

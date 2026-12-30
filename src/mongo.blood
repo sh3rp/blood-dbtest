@@ -1,0 +1,411 @@
+namespace dbtest.mongo
+
+pub const OP_MSG: i32 = 2013i32
+
+@derive(Eq, Show)
+pub enum MongoError {
+    Network { msg: str },
+    Protocol { msg: str },
+    Auth { msg: str },
+    CommandFailed { code: i64, errmsg: str },
+    Unsupported { msg: str },
+}
+
+pub struct ServerInfo {
+    max_wire_version: i64,
+    max_bson_size: i64,
+    max_write_batch: i64,
+    is_writable_primary: bool,
+    topology: str,
+}
+
+pub linear struct MongoConn {
+    fd: std.os.Fd,
+    next_req_id: i32,
+    db: str,
+    info: ServerInfo,
+}
+
+priv fn resolve_target(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { MongoError } {
+    // Fast-path direct IP literal or localhost
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if direct is .Some(addr) {
+        return addr
+    }
+    let ips = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        e => fail MongoError.Network { msg: "DNS lookup failed for '${host}': $e" }
+    }
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(ips, port)?
+    } catch {
+        std.Malformed { .. } => fail MongoError.Network { msg: "DNS returned invalid IP for '${host}'" }
+    }
+    if addrs.is_empty() {
+        fail MongoError.Network { msg: "DNS returned no addresses for '${host}'" }
+    }
+    addrs[0u64]
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { MongoError } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        e => fail MongoError.Network { msg: "TCP send failed: $e" }
+    }
+}
+
+priv fn recv_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, want: u64) needs { std.sys.Net } fails { MongoError } {
+    while buf.len() < want {
+        let need = want - buf.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, need)?
+        } catch {
+            e => fail MongoError.Network { msg: "TCP recv failed: $e" }
+        }
+        if n == 0u64 {
+            fail MongoError.Network { msg: "MongoDB connection closed unexpectedly by peer" }
+        }
+    }
+}
+
+pub fn encode_op_msg(req_id: i32, resp_to: i32, doc: dbtest.bson.BsonDoc) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // 16-byte MsgHeader
+    out.push_u32_le(0u32)                 // messageLength placeholder
+    out.push_u32_le(req_id.to_u32())      // requestID
+    out.push_u32_le(resp_to.to_u32())     // responseTo
+    out.push_u32_le(OP_MSG.to_u32())      // opCode = 2013
+    // OP_MSG body
+    out.push_u32_le(0u32)                 // flagBits = 0
+    out.push_byte(0u8)                    // Section kind 0 (single BSON body)
+    dbtest.bson.encode_doc_into(mut out, doc)
+    out.put_u32_le(0u64, out.len().to_u32())
+    out
+}
+
+pub fn decode_op_msg_frame(frame: [u8]) -> (i32, i32, dbtest.bson.BsonDoc) fails { MongoError } {
+    if frame.len() < 26u64 {
+        fail MongoError.Protocol { msg: "OP_MSG frame too short (${frame.len()} bytes)" }
+    }
+    let req_id = try { dbtest.bson.read_i32_le(frame, 4u64)? } catch { dbtest.bson.BsonError { msg } => fail MongoError.Protocol { msg: msg } }
+    let resp_to = try { dbtest.bson.read_i32_le(frame, 8u64)? } catch { dbtest.bson.BsonError { msg } => fail MongoError.Protocol { msg: msg } }
+    let op_code = try { dbtest.bson.read_i32_le(frame, 12u64)? } catch { dbtest.bson.BsonError { msg } => fail MongoError.Protocol { msg: msg } }
+    if op_code != OP_MSG {
+        fail MongoError.Protocol { msg: "expected OP_MSG (2013), got opcode ${op_code}" }
+    }
+    let kind = frame[20u64]
+    if kind != 0u8 {
+        fail MongoError.Protocol { msg: "expected OP_MSG section kind 0, got ${kind}" }
+    }
+    let (doc, _) = try {
+        dbtest.bson.decode_doc_at(frame, 21u64)?
+    } catch {
+        dbtest.bson.BsonError { msg } => fail MongoError.Protocol { msg: "BSON decode error: ${msg}" }
+    }
+    (req_id, resp_to, doc)
+}
+
+pub fn MongoConn.raw_command(mut c: MongoConn, db: str, move cmd: dbtest.bson.BsonDoc) -> dbtest.bson.BsonDoc needs { std.sys.Net } fails { MongoError } {
+    let body = move cmd
+    body.push_str("$$db", db)
+
+    let req_id = c.next_req_id
+    c.next_req_id = c.next_req_id + 1i32
+    let wire = encode_op_msg(req_id, 0i32, body)
+    send_all(c.fd, wire.view_of())?
+
+    let hdr = std.bytes.Bytes.new()
+    recv_exact(c.fd, mut hdr, 4u64)?
+    let msg_len_i = try {
+        dbtest.bson.read_i32_le(hdr.view_of(), 0u64)?
+    } catch {
+        dbtest.bson.BsonError { msg } => fail MongoError.Protocol { msg: msg }
+    }
+    if msg_len_i < 26i32 || msg_len_i > 67_108_864i32 {
+        fail MongoError.Protocol { msg: "invalid MongoDB reply length: ${msg_len_i}" }
+    }
+    let total_len = msg_len_i.to_u64()
+    recv_exact(c.fd, mut hdr, total_len)?
+
+    let (_, resp_to, doc) = decode_op_msg_frame(hdr.view_of())?
+    if resp_to != req_id {
+        fail MongoError.Protocol { msg: "mismatched responseTo: expected ${req_id}, got ${resp_to}" }
+    }
+    doc
+}
+
+pub fn MongoConn.command(mut c: MongoConn, db: str, move cmd: dbtest.bson.BsonDoc) -> dbtest.bson.BsonDoc needs { std.sys.Net } fails { MongoError } {
+    let resp = c.raw_command(db, move cmd)?
+    if !resp.is_ok() {
+        let code = resp.get_i64("code") ?? -1i64
+        let errmsg = resp.get_str("errmsg") ?? "unknown MongoDB server error"
+        fail MongoError.CommandFailed { code: code, errmsg: errmsg }
+    }
+    resp
+}
+
+priv fn make_nonce(mut seed: u64) -> str {
+    let raw: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 18u64 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        raw.push(((seed >> 33u64) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+}
+
+priv fn authenticate_scram(mut c: MongoConn, u: dbtest.uri.MongoUri, nonce_seed: u64) needs { std.sys.Net } fails { MongoError } {
+    let s = nonce_seed
+    let nonce = make_nonce(mut s)
+    let first_msg = dbtest.scram.client_first_message(u.username, nonce)
+
+    let start_cmd = dbtest.bson.BsonDoc.new()
+    start_cmd.push_i32("saslStart", 1i32)
+    start_cmd.push_str("mechanism", "SCRAM-SHA-256")
+    start_cmd.push_binary("payload", 0u8, std.bytes.of_str(first_msg))
+    start_cmd.push_i32("autoAuthorize", 1i32)
+
+    let r1 = c.command(u.auth_source, move start_cmd)?
+    let conv_id = r1.get_i64("conversationId") ?? 1i64
+    let payload1 = match r1.get_binary("payload") {
+        .Some(b) => b,
+        .None => fail MongoError.Auth { msg: "missing SCRAM payload in saslStart response" },
+    }
+    let srv_first = try { std.text.from_utf8(payload1)? } catch {
+        std.Malformed { .. } => fail MongoError.Auth { msg: "invalid UTF-8 in SCRAM challenge" }
+    }
+
+    let step2 = try {
+        dbtest.scram.compute_client_final(u.username, u.password, nonce, srv_first)?
+    } catch {
+        dbtest.scram.ScramError { msg } => fail MongoError.Auth { msg: msg }
+    }
+
+    let cont_cmd = dbtest.bson.BsonDoc.new()
+    cont_cmd.push_i32("saslContinue", 1i32)
+    cont_cmd.push_i32("conversationId", conv_id.to_i32())
+    cont_cmd.push_binary("payload", 0u8, std.bytes.of_str(step2.client_final))
+
+    let r2 = c.command(u.auth_source, move cont_cmd)?
+    let payload2 = match r2.get_binary("payload") {
+        .Some(b) => b,
+        .None => fail MongoError.Auth { msg: "missing SCRAM payload in saslContinue response" },
+    }
+    let srv_final = try { std.text.from_utf8(payload2)? } catch {
+        std.Malformed { .. } => fail MongoError.Auth { msg: "invalid UTF-8 in SCRAM server final" }
+    }
+    try {
+        dbtest.scram.verify_server_final(srv_final, step2.expected_server_sig)?
+    } catch {
+        dbtest.scram.ScramError { msg } => fail MongoError.Auth { msg: msg }
+    }
+
+    // Complete conversation if server hasn't marked done: true yet
+    let done = r2.get_bool("done") ?? false
+    if !done {
+        let fin_cmd = dbtest.bson.BsonDoc.new()
+        fin_cmd.push_i32("saslContinue", 1i32)
+        fin_cmd.push_i32("conversationId", conv_id.to_i32())
+        let empty: Vec<u8> = Vec.new()
+        fin_cmd.push_binary("payload", 0u8, move empty)
+        let _ = c.command(u.auth_source, move fin_cmd)?
+    }
+}
+
+pub fn MongoConn.connect(u: dbtest.uri.MongoUri) -> MongoConn needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { MongoError } {
+    if u.tls {
+        fail MongoError.Unsupported { msg: "TLS connections (tls=true) are not yet enabled in blood-dbtest; connect over plain TCP or via an SSH/TLS tunnel" }
+    }
+    let addr = resolve_target(u.host, u.port)?
+    let secs = (u.connect_timeout_ms / 1000u64).to_i64()
+    let nsecs = ((u.connect_timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    let timeout = std.os.Timespec { sec: secs, nsec: nsecs }
+
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        e => fail MongoError.Network { msg: "failed to connect to ${u.host}:${u.port}: $e" }
+    }
+
+    let info = ServerInfo {
+        max_wire_version: 0i64,
+        max_bson_size: 16_777_216i64,
+        max_write_batch: 100_000i64,
+        is_writable_primary: true,
+        topology: "standalone",
+    }
+    let conn = MongoConn {
+        fd: move fd,
+        next_req_id: 1i32,
+        db: u.database.clone(),
+        info: info,
+    }
+    errdefer MongoConn.close(move conn)
+
+    // Wire handshake (`hello`)
+    let hello = dbtest.bson.BsonDoc.new()
+    hello.push_i32("hello", 1i32)
+    let client_meta = dbtest.bson.BsonDoc.new()
+    let app_doc = dbtest.bson.BsonDoc.new()
+    app_doc.push_str("name", u.app_name)
+    client_meta.push_doc("application", move app_doc)
+    let drv_doc = dbtest.bson.BsonDoc.new()
+    drv_doc.push_str("name", "blood-dbtest")
+    drv_doc.push_str("version", "0.1.0")
+    client_meta.push_doc("driver", move drv_doc)
+    hello.push_doc("client", move client_meta)
+
+    let hresp = conn.command("admin", move hello)?
+    let wire_v = hresp.get_i64("maxWireVersion") ?? 0i64
+    let max_bson = hresp.get_i64("maxBsonObjectSize") ?? 16_777_216i64
+    let max_batch = hresp.get_i64("maxWriteBatchSize") ?? 100_000i64
+    let primary = hresp.get_bool("isWritablePrimary") ?? (hresp.get_bool("ismaster") ?? true)
+    let topo = match hresp.get_str("setName") {
+        .Some(rs) => "replicaSet(${rs})",
+        .None => match hresp.get_str("msg") {
+            .Some(m) => if m == "isdbgrid" { "mongos" } else { "standalone" },
+            .None => "standalone",
+        },
+    }
+    conn.info = ServerInfo {
+        max_wire_version: wire_v,
+        max_bson_size: max_bson,
+        max_write_batch: max_batch,
+        is_writable_primary: primary,
+        topology: topo,
+    }
+
+    if u.has_auth {
+        authenticate_scram(mut conn, u, std.sys.Clock.now())?
+    }
+    conn
+}
+
+pub fn MongoConn.close(move c: MongoConn) needs { std.sys.Net } {
+    let MongoConn { fd, next_req_id: _, db: _, info: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------- High-Level Database Operations ----------
+
+pub fn MongoConn.ping(mut c: MongoConn) needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_i32("ping", 1i32)
+    let _ = c.command("admin", move cmd)?
+}
+
+pub fn MongoConn.insert_docs(mut c: MongoConn, coll: str, move docs: Vec<dbtest.bson.BsonVal>) -> i64 needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("insert", coll)
+    cmd.push_array("documents", move docs)
+    cmd.push_bool("ordered", false)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.get_i64("n") ?? 0i64
+}
+
+pub fn MongoConn.find_docs(
+    mut c: MongoConn,
+    coll: str,
+    move filter: dbtest.bson.BsonDoc,
+    move sort_doc: Option<dbtest.bson.BsonDoc>,
+    limit: i32
+) -> u64 needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("find", coll)
+    cmd.push_doc("filter", move filter)
+    if sort_doc is .Some(s) {
+        cmd.push_doc("sort", move s)
+    }
+    if limit > 0i32 {
+        cmd.push_i32("limit", limit)
+    }
+    cmd.push_bool("singleBatch", true)
+    let resp = c.command(c.db.clone(), move cmd)?
+    match resp.get_doc("cursor") {
+        .Some(cur) => cur.get_array_len("firstBatch") ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+pub fn MongoConn.update_one(
+    mut c: MongoConn,
+    coll: str,
+    move filter: dbtest.bson.BsonDoc,
+    move update: dbtest.bson.BsonDoc
+) -> i64 needs { std.sys.Net } fails { MongoError } {
+    let u_spec = dbtest.bson.BsonDoc.new()
+    u_spec.push_doc("q", move filter)
+    u_spec.push_doc("u", move update)
+    u_spec.push_bool("multi", false)
+
+    let updates: Vec<dbtest.bson.BsonVal> = Vec.new()
+    updates.push(dbtest.bson.BsonVal.Doc(move u_spec))
+
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("update", coll)
+    cmd.push_array("updates", move updates)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.get_i64("nModified") ?? (resp.get_i64("n") ?? 0i64)
+}
+
+pub fn MongoConn.delete_one(mut c: MongoConn, coll: str, move filter: dbtest.bson.BsonDoc) -> i64 needs { std.sys.Net } fails { MongoError } {
+    let d_spec = dbtest.bson.BsonDoc.new()
+    d_spec.push_doc("q", move filter)
+    d_spec.push_i32("limit", 1i32)
+
+    let deletes: Vec<dbtest.bson.BsonVal> = Vec.new()
+    deletes.push(dbtest.bson.BsonVal.Doc(move d_spec))
+
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("delete", coll)
+    cmd.push_array("deletes", move deletes)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.get_i64("n") ?? 0i64
+}
+
+pub fn MongoConn.create_index(mut c: MongoConn, coll: str, name: str, move keys: dbtest.bson.BsonDoc) needs { std.sys.Net } fails { MongoError } {
+    let spec = dbtest.bson.BsonDoc.new()
+    spec.push_doc("key", move keys)
+    spec.push_str("name", name)
+
+    let idxs: Vec<dbtest.bson.BsonVal> = Vec.new()
+    idxs.push(dbtest.bson.BsonVal.Doc(move spec))
+
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("createIndexes", coll)
+    cmd.push_array("indexes", move idxs)
+    let _ = c.command(c.db.clone(), move cmd)?
+}
+
+pub fn MongoConn.aggregate_count(mut c: MongoConn, coll: str, move pipeline: Vec<dbtest.bson.BsonVal>) -> u64 needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("aggregate", coll)
+    cmd.push_array("pipeline", move pipeline)
+    let cur = dbtest.bson.BsonDoc.new()
+    cmd.push_doc("cursor", move cur)
+    let resp = c.command(c.db.clone(), move cmd)?
+    match resp.get_doc("cursor") {
+        .Some(c_doc) => c_doc.get_array_len("firstBatch") ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+pub fn MongoConn.drop_collection_quiet(mut c: MongoConn, coll: str) needs { std.sys.Net } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("drop", coll)
+    let _ = try {
+        let _ = c.raw_command(c.db.clone(), move cmd)?
+    } catch {
+        _ => ()
+    }
+}

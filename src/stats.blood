@@ -1,0 +1,120 @@
+namespace dbtest.stats
+
+pub struct BenchResult {
+    name: str,
+    description: str,
+    ops: u64,
+    docs: u64,
+    errors: u64,
+    total_ms: f64,
+    ops_per_sec: f64,
+    docs_per_sec: f64,
+    min_ms: f64,
+    mean_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+    passed: bool,
+    sla_note: str,
+}
+
+priv fn percentile_ns(sorted: Vec<u64>, p: f64) -> u64 {
+    if sorted.is_empty() { return 0u64 }
+    let n = sorted.len()
+    let raw = ((n.to_f64() - 1.0) * p).round()
+    let idx = if raw < 0.0 { 0u64 } else { raw.to_u64() }
+    let clamped = if idx >= n { n - 1u64 } else { idx }
+    sorted[clamped]
+}
+
+pub fn summarize(
+    name: str,
+    description: str,
+    docs: u64,
+    errors: u64,
+    wall_ns: u64,
+    move latencies_ns: Vec<u64>
+) -> BenchResult {
+    let samples = move latencies_ns
+    samples.sort()
+    let ops = samples.len()
+    let sum_ns: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ops {
+        sum_ns = sum_ns + samples[i]
+        i = i + 1u64
+    }
+
+    let safe_wall_ns = if wall_ns == 0u64 { 1u64 } else { wall_ns }
+    let total_ms = safe_wall_ns.to_f64() / 1_000_000.0
+    let secs = safe_wall_ns.to_f64() / 1_000_000_000.0
+    let ops_per_sec = ops.to_f64() / secs
+    let docs_per_sec = docs.to_f64() / secs
+
+    let min_ms = if ops > 0u64 { samples[0u64].to_f64() / 1_000_000.0 } else { 0.0 }
+    let max_ms = if ops > 0u64 { samples[ops - 1u64].to_f64() / 1_000_000.0 } else { 0.0 }
+    let mean_ms = if ops > 0u64 { (sum_ns.to_f64() / ops.to_f64()) / 1_000_000.0 } else { 0.0 }
+    let p50_ms = percentile_ns(samples, 0.50).to_f64() / 1_000_000.0
+    let p95_ms = percentile_ns(samples, 0.95).to_f64() / 1_000_000.0
+    let p99_ms = percentile_ns(samples, 0.99).to_f64() / 1_000_000.0
+
+    BenchResult {
+        name: name.clone(),
+        description: description.clone(),
+        ops: ops,
+        docs: docs,
+        errors: errors,
+        total_ms: total_ms,
+        ops_per_sec: ops_per_sec,
+        docs_per_sec: docs_per_sec,
+        min_ms: min_ms,
+        mean_ms: mean_ms,
+        p50_ms: p50_ms,
+        p95_ms: p95_ms,
+        p99_ms: p99_ms,
+        max_ms: max_ms,
+        passed: errors == 0u64,
+        sla_note: if errors > 0u64 { "${errors} op error(s)" } else { "ok" },
+    }
+}
+
+pub fn apply_sla(mut r: BenchResult, min_ops: f64, max_p99_ms: f64) {
+    if r.errors > 0u64 {
+        r.passed = false
+        r.sla_note = "${r.errors} op error(s)"
+        return
+    }
+    // Index build is a single DDL op; skip per-op throughput SLA on 1-op DDL benchmarks
+    if min_ops > 0.0 && r.ops > 5u64 && r.ops_per_sec < min_ops {
+        r.passed = false
+        r.sla_note = "ops/s below SLA"
+        return
+    }
+    if max_p99_ms > 0.0 && r.ops > 5u64 && r.p99_ms > max_p99_ms {
+        r.passed = false
+        r.sla_note = "p99 > ${max_p99_ms}ms"
+        return
+    }
+    r.passed = true
+    r.sla_note = "ok"
+}
+
+pub fn fmt_f2(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 100.0).round().to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let fstr = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${fstr}" } else { "${whole}.${fstr}" }
+}
+
+pub fn fmt_f1(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 10.0).round().to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "blood_dbtest",
+    entry: "dbtest.main.main",
+    src: "src",
+}

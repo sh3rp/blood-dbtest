@@ -1,0 +1,610 @@
+namespace dbtest.benchmarks
+
+pub struct BenchConfig {
+    ops: u64,
+    batch_size: u64,
+    workers: u64,
+    payload_bytes: u64,
+    suite: str,
+    collection: str,
+    keep_data: bool,
+    min_ops: f64,
+    max_p99_ms: f64,
+    json_output: bool,
+}
+
+pub fn BenchConfig.defaults() -> BenchConfig {
+    BenchConfig {
+        ops: 500u64,
+        batch_size: 100u64,
+        workers: 4u64,
+        payload_bytes: 256u64,
+        suite: "all",
+        collection: "blood_dbtest_bench",
+        keep_data: false,
+        min_ops: 0.0,
+        max_p99_ms: 0.0,
+        json_output: false,
+    }
+}
+
+pub struct SuiteReport {
+    target: str,
+    database: str,
+    collection: str,
+    server_info: dbtest.mongo.ServerInfo,
+    results: Vec<dbtest.stats.BenchResult>,
+    all_passed: bool,
+}
+
+priv fn make_padding(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let alpha = std.bytes.of_str("abcdefghijklmnopqrstuvwxyz0123456789")
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(alpha[i % alpha.len()])
+        i = i + 1u64
+    }
+    try { b.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn make_doc(id: i64, pad: str) -> dbtest.bson.BsonDoc {
+    let d = dbtest.bson.BsonDoc.new()
+    let cat_n = id % 10i64
+    let tenant_n = id % 25i64
+    let score = ((id * 37i64 + 17i64) % 1000i64)
+    d.push_i64("_id", id)
+    d.push_str("tenant", "tenant_${tenant_n}")
+    d.push_str("category", "cat_${cat_n}")
+    d.push_i64("score", score)
+    d.push_bool("active", (id % 2i64) == 0i64)
+    d.push_str("payload", pad)
+    d
+}
+
+priv fn want_bench(suite: str, name: str, group: str) -> bool {
+    if suite == "all" || suite.is_empty() { return true }
+    let parts = suite.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if p == "all" || p == name || p == group {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn run_ping_rtt(mut conn: dbtest.mongo.MongoConn, ops: u64) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let n = if ops > 200u64 { 200u64 } else { ops }
+    let lats: Vec<u64> = Vec.with_capacity(n)
+    let errs: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < n {
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            conn.ping()?
+            true
+        } catch {
+            _ => false
+        }
+        let dt = std.sys.Clock.now() - t0
+        if ok { lats.push(dt) } else { errs = errs + 1u64 }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("ping_rtt", "Baseline ping command round-trip latency", lats.len(), errs, wall, move lats)
+}
+
+priv fn run_insert_single(mut conn: dbtest.mongo.MongoConn, coll: str, ops: u64, base_id: i64, pad: str) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let lats: Vec<u64> = Vec.with_capacity(ops)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < ops {
+        let batch: Vec<dbtest.bson.BsonVal> = Vec.new()
+        batch.push(dbtest.bson.BsonVal.Doc(make_doc(base_id + i.to_i64(), pad)))
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            let _ = conn.insert_docs(coll, move batch)?
+            true
+        } catch {
+            _ => false
+        }
+        let dt = std.sys.Clock.now() - t0
+        if ok {
+            lats.push(dt)
+            docs_ok = docs_ok + 1u64
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("insert_single", "Sequential single-document inserts", docs_ok, errs, wall, move lats)
+}
+
+priv fn run_insert_bulk(mut conn: dbtest.mongo.MongoConn, coll: str, total_docs: u64, batch_sz: u64, base_id: i64, pad: str) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let bsz = if batch_sz == 0u64 { 50u64 } else { batch_sz }
+    let batches = (total_docs + bsz - 1u64) / bsz
+    let lats: Vec<u64> = Vec.with_capacity(batches)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let next_id = base_id
+    let t_start = std.sys.Clock.now()
+    let b: u64 = 0u64
+    while b < batches {
+        let rem = total_docs - (b * bsz)
+        let cnt = if rem < bsz { rem } else { bsz }
+        let docs: Vec<dbtest.bson.BsonVal> = Vec.with_capacity(cnt)
+        let j: u64 = 0u64
+        while j < cnt {
+            docs.push(dbtest.bson.BsonVal.Doc(make_doc(next_id, pad)))
+            next_id = next_id + 1i64
+            j = j + 1u64
+        }
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            let _ = conn.insert_docs(coll, move docs)?
+            true
+        } catch {
+            _ => false
+        }
+        let dt = std.sys.Clock.now() - t0
+        if ok {
+            lats.push(dt)
+            docs_ok = docs_ok + cnt
+        } else {
+            errs = errs + 1u64
+        }
+        b = b + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("insert_bulk", "Batched bulk inserts (${bsz} docs/batch)", docs_ok, errs, wall, move lats)
+}
+
+priv fn run_index_build(mut conn: dbtest.mongo.MongoConn, coll: str) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let lats: Vec<u64> = Vec.new()
+    let errs: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+
+    let k1 = dbtest.bson.BsonDoc.new()
+    k1.push_i32("category", 1i32)
+    k1.push_i32("score", -1i32)
+    let t0 = std.sys.Clock.now()
+    let ok1 = try { conn.create_index(coll, "idx_cat_score", move k1)?; true } catch { _ => false }
+    let dt1 = std.sys.Clock.now() - t0
+    if ok1 { lats.push(dt1) } else { errs = errs + 1u64 }
+
+    let k2 = dbtest.bson.BsonDoc.new()
+    k2.push_i32("tenant", 1i32)
+    let t1 = std.sys.Clock.now()
+    let ok2 = try { conn.create_index(coll, "idx_tenant", move k2)?; true } catch { _ => false }
+    let dt2 = std.sys.Clock.now() - t1
+    if ok2 { lats.push(dt2) } else { errs = errs + 1u64 }
+
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("index_build", "Secondary composite & single-field index creation", lats.len(), errs, wall, move lats)
+}
+
+priv fn run_find_point(mut conn: dbtest.mongo.MongoConn, coll: str, ops: u64, key_span: i64) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let span = if key_span <= 0i64 { 1i64 } else { key_span }
+    let lats: Vec<u64> = Vec.with_capacity(ops)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < ops {
+        let target_id = ((i.to_i64() * 2654435761i64) % span).abs()
+        let filter = dbtest.bson.BsonDoc.new()
+        filter.push_i64("_id", target_id)
+        let t0 = std.sys.Clock.now()
+        let res_n: Option<u64> = try {
+            .Some(conn.find_docs(coll, move filter, .None, 1i32)?)
+        } catch {
+            _ => .None
+        }
+        let dt = std.sys.Clock.now() - t0
+        if res_n is .Some(cnt) {
+            lats.push(dt)
+            docs_ok = docs_ok + cnt
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("find_point", "Indexed primary-key (_id) point lookups", docs_ok, errs, wall, move lats)
+}
+
+priv fn run_find_range(mut conn: dbtest.mongo.MongoConn, coll: str, ops: u64) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let n = if ops > 200u64 { 200u64 } else { ops }
+    let lats: Vec<u64> = Vec.with_capacity(n)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < n {
+        let cat = i % 10u64
+        let min_score = ((i * 53u64) % 700u64).to_i64()
+        let gte_doc = dbtest.bson.BsonDoc.new()
+        gte_doc.push_i64("$$gte", min_score)
+        let filter = dbtest.bson.BsonDoc.new()
+        filter.push_str("category", "cat_${cat}")
+        filter.push_doc("score", move gte_doc)
+        let sort_d = dbtest.bson.BsonDoc.new()
+        sort_d.push_i32("score", -1i32)
+        let t0 = std.sys.Clock.now()
+        let res_n: Option<u64> = try {
+            .Some(conn.find_docs(coll, move filter, .Some(move sort_d), 20i32)?)
+        } catch {
+            _ => .None
+        }
+        let dt = std.sys.Clock.now() - t0
+        if res_n is .Some(cnt) {
+            lats.push(dt)
+            docs_ok = docs_ok + cnt
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("find_range", "Indexed range filter + sort + limit(20) scans", docs_ok, errs, wall, move lats)
+}
+
+priv fn run_update_single(mut conn: dbtest.mongo.MongoConn, coll: str, ops: u64, key_span: i64) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let span = if key_span <= 0i64 { 1i64 } else { key_span }
+    let lats: Vec<u64> = Vec.with_capacity(ops)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < ops {
+        let target_id = ((i.to_i64() * 1140071481i64) % span).abs()
+        let filter = dbtest.bson.BsonDoc.new()
+        filter.push_i64("_id", target_id)
+        let inc_d = dbtest.bson.BsonDoc.new()
+        inc_d.push_i64("score", 1i64)
+        let set_d = dbtest.bson.BsonDoc.new()
+        set_d.push_bool("active", (i % 2u64) == 0u64)
+        let upd = dbtest.bson.BsonDoc.new()
+        upd.push_doc("$$inc", move inc_d)
+        upd.push_doc("$$set", move set_d)
+
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            let _ = conn.update_one(coll, move filter, move upd)?
+            true
+        } catch {
+            _ => false
+        }
+        let dt = std.sys.Clock.now() - t0
+        if ok {
+            lats.push(dt)
+            docs_ok = docs_ok + 1u64
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("update_single", "Indexed in-place updates ($$inc + $$set)", docs_ok, errs, wall, move lats)
+}
+
+priv fn run_aggregate_group(mut conn: dbtest.mongo.MongoConn, coll: str, ops: u64) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let n = if ops > 60u64 { 60u64 } else { ops }
+    let lats: Vec<u64> = Vec.with_capacity(n)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < n {
+        let pipe: Vec<dbtest.bson.BsonVal> = Vec.new()
+
+        let m_inner = dbtest.bson.BsonDoc.new()
+        m_inner.push_bool("active", (i % 2u64) == 0u64)
+        let st_match = dbtest.bson.BsonDoc.new()
+        st_match.push_doc("$$match", move m_inner)
+        pipe.push(dbtest.bson.BsonVal.Doc(move st_match))
+
+        let sum_d = dbtest.bson.BsonDoc.new()
+        sum_d.push_i32("$$sum", 1i32)
+        let avg_d = dbtest.bson.BsonDoc.new()
+        avg_d.push_str("$$avg", "$$score")
+        let g_inner = dbtest.bson.BsonDoc.new()
+        g_inner.push_str("_id", "$$category")
+        g_inner.push_doc("count", move sum_d)
+        g_inner.push_doc("avgScore", move avg_d)
+        let st_group = dbtest.bson.BsonDoc.new()
+        st_group.push_doc("$$group", move g_inner)
+        pipe.push(dbtest.bson.BsonVal.Doc(move st_group))
+
+        let s_inner = dbtest.bson.BsonDoc.new()
+        s_inner.push_i32("avgScore", -1i32)
+        let st_sort = dbtest.bson.BsonDoc.new()
+        st_sort.push_doc("$$sort", move s_inner)
+        pipe.push(dbtest.bson.BsonVal.Doc(move st_sort))
+
+        let t0 = std.sys.Clock.now()
+        let res_n: Option<u64> = try {
+            .Some(conn.aggregate_count(coll, move pipe)?)
+        } catch {
+            _ => .None
+        }
+        let dt = std.sys.Clock.now() - t0
+        if res_n is .Some(cnt) {
+            lats.push(dt)
+            docs_ok = docs_ok + cnt
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("aggregate_group", "Aggregation pipeline ($$match -> $$group -> $$sort)", docs_ok, errs, wall, move lats)
+}
+
+priv struct WorkerResult {
+    lats: Vec<u64>,
+    docs: u64,
+    errs: u64,
+}
+
+priv fn run_mixed_worker(
+    u: dbtest.uri.MongoUri,
+    coll: str,
+    worker_id: u64,
+    ops_per_worker: u64,
+    key_span: i64,
+    insert_base: i64,
+    pad: str
+) -> WorkerResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let lats: Vec<u64> = Vec.with_capacity(ops_per_worker)
+    let span = if key_span <= 0i64 { 1i64 } else { key_span }
+    let conn = try {
+        dbtest.mongo.MongoConn.connect(u)?
+    } catch {
+        _ => return WorkerResult { lats: lats, docs: 0u64, errs: ops_per_worker }
+    }
+    defer dbtest.mongo.MongoConn.close(move conn)
+
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ops_per_worker {
+        let pick = (i + worker_id * 3u64) % 10u64
+        let t0 = std.sys.Clock.now()
+        let ok = if pick < 5u64 {
+            // 50% point reads
+            let tid = (((i + worker_id * 97u64).to_i64() * 2654435761i64) % span).abs()
+            let f = dbtest.bson.BsonDoc.new()
+            f.push_i64("_id", tid)
+            try { let _ = conn.find_docs(coll, move f, .None, 1i32)?; true } catch { _ => false }
+        } else if pick < 8u64 {
+            // 30% updates
+            let tid = (((i + worker_id * 53u64).to_i64() * 1140071481i64) % span).abs()
+            let f = dbtest.bson.BsonDoc.new()
+            f.push_i64("_id", tid)
+            let inc_d = dbtest.bson.BsonDoc.new()
+            inc_d.push_i64("score", 2i64)
+            let upd = dbtest.bson.BsonDoc.new()
+            upd.push_doc("$$inc", move inc_d)
+            try { let _ = conn.update_one(coll, move f, move upd)?; true } catch { _ => false }
+        } else {
+            // 20% inserts
+            let new_id = insert_base + (worker_id * ops_per_worker + i).to_i64()
+            let batch: Vec<dbtest.bson.BsonVal> = Vec.new()
+            batch.push(dbtest.bson.BsonVal.Doc(make_doc(new_id, pad)))
+            try { let _ = conn.insert_docs(coll, move batch)?; true } catch { _ => false }
+        }
+        let dt = std.sys.Clock.now() - t0
+        if ok {
+            lats.push(dt)
+            docs_ok = docs_ok + 1u64
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    WorkerResult { lats: lats, docs: docs_ok, errs: errs }
+}
+
+priv fn run_mixed_concurrent(
+    u: dbtest.uri.MongoUri,
+    coll: str,
+    workers: u64,
+    total_ops: u64,
+    key_span: i64,
+    insert_base: i64,
+    pad: str
+) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let w = if workers == 0u64 { 1u64 } else { workers }
+    let per_w = (total_ops + w - 1u64) / w
+    let worker_ids: Vec<u64> = Vec.with_capacity(w)
+    let wi: u64 = 0u64
+    while wi < w {
+        worker_ids.push(wi)
+        wi = wi + 1u64
+    }
+
+    let t_start = std.sys.Clock.now()
+    let w_results = std.tasks.par_map(worker_ids) { wid =>
+        run_mixed_worker(u, coll, wid, per_w, key_span, insert_base, pad)
+    }
+    let wall = std.sys.Clock.now() - t_start
+
+    let all_lats: Vec<u64> = Vec.new()
+    let total_docs: u64 = 0u64
+    let total_errs: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < w_results.len() {
+        let wr = w_results[ri]
+        total_docs = total_docs + wr.docs
+        total_errs = total_errs + wr.errs
+        let li: u64 = 0u64
+        while li < wr.lats.len() {
+            all_lats.push(wr.lats[li])
+            li = li + 1u64
+        }
+        ri = ri + 1u64
+    }
+    dbtest.stats.summarize("mixed_concurrent", "Concurrent YCSB-A mix (${w} workers: 50%R/30%U/20%I)", total_docs, total_errs, wall, move all_lats)
+}
+
+priv fn run_delete_single(mut conn: dbtest.mongo.MongoConn, coll: str, ops: u64, base_id: i64) -> dbtest.stats.BenchResult needs { std.sys.Net, std.sys.Clock } {
+    let lats: Vec<u64> = Vec.with_capacity(ops)
+    let errs: u64 = 0u64
+    let docs_ok: u64 = 0u64
+    let t_start = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < ops {
+        let filter = dbtest.bson.BsonDoc.new()
+        filter.push_i64("_id", base_id + i.to_i64())
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            let _ = conn.delete_one(coll, move filter)?
+            true
+        } catch {
+            _ => false
+        }
+        let dt = std.sys.Clock.now() - t0
+        if ok {
+            lats.push(dt)
+            docs_ok = docs_ok + 1u64
+        } else {
+            errs = errs + 1u64
+        }
+        i = i + 1u64
+    }
+    let wall = std.sys.Clock.now() - t_start
+    dbtest.stats.summarize("delete_single", "Indexed single-document deletes by _id", docs_ok, errs, wall, move lats)
+}
+
+pub fn run_suite(u: dbtest.uri.MongoUri, cfg: BenchConfig) -> SuiteReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } fails { dbtest.mongo.MongoError } {
+    let conn = dbtest.mongo.MongoConn.connect(u)?
+    defer dbtest.mongo.MongoConn.close(move conn)
+
+    let info = conn.info.clone()
+    let coll = cfg.collection.clone()
+    let pad = make_padding(cfg.payload_bytes)
+
+    // Clean start before benchmarking
+    conn.drop_collection_quiet(coll)
+    let results: Vec<dbtest.stats.BenchResult> = Vec.new()
+
+    // Warmup ping
+    let _ = try { conn.ping()? } catch { _ => () }
+
+    let seeded_docs: i64 = 0i64
+
+    // 1. Ping RTT
+    if want_bench(cfg.suite, "ping_rtt", "ping") {
+        let r = run_ping_rtt(mut conn, cfg.ops)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 2. Single-document inserts
+    if want_bench(cfg.suite, "insert_single", "write") {
+        let r = run_insert_single(mut conn, coll, cfg.ops, 0i64, pad)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        seeded_docs = seeded_docs + cfg.ops.to_i64()
+        results.push(r)
+    }
+
+    // 3. Bulk inserts
+    let bulk_total = cfg.ops * 4u64
+    if want_bench(cfg.suite, "insert_bulk", "write") {
+        let r = run_insert_bulk(mut conn, coll, bulk_total, cfg.batch_size, seeded_docs, pad)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        seeded_docs = seeded_docs + bulk_total.to_i64()
+        results.push(r)
+    }
+
+    // Ensure dataset exists if user ran a read/update/agg/delete-only suite
+    let need_seed = want_bench(cfg.suite, "index_build", "index")
+        || want_bench(cfg.suite, "find_point", "read")
+        || want_bench(cfg.suite, "find_range", "read")
+        || want_bench(cfg.suite, "update_single", "update")
+        || want_bench(cfg.suite, "aggregate_group", "agg")
+        || want_bench(cfg.suite, "mixed_concurrent", "concurrent")
+        || want_bench(cfg.suite, "delete_single", "delete")
+    if need_seed && seeded_docs == 0i64 {
+        let _ = run_insert_bulk(mut conn, coll, cfg.ops, cfg.batch_size, 0i64, pad)
+        seeded_docs = cfg.ops.to_i64()
+    }
+
+    // 4. Secondary Index Build
+    if want_bench(cfg.suite, "index_build", "index") {
+        let r = run_index_build(mut conn, coll)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 5. Point Lookups by _id
+    if want_bench(cfg.suite, "find_point", "read") {
+        let r = run_find_point(mut conn, coll, cfg.ops, seeded_docs)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 6. Indexed Range + Sort Scans
+    if want_bench(cfg.suite, "find_range", "read") {
+        let r = run_find_range(mut conn, coll, cfg.ops)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 7. Indexed Single-Document Updates
+    if want_bench(cfg.suite, "update_single", "update") {
+        let r = run_update_single(mut conn, coll, cfg.ops, seeded_docs)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 8. Aggregation Pipeline
+    if want_bench(cfg.suite, "aggregate_group", "agg") {
+        let r = run_aggregate_group(mut conn, coll, cfg.ops)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 9. Multi-Worker Concurrent YCSB-A Mixed Workload
+    if want_bench(cfg.suite, "mixed_concurrent", "concurrent") {
+        let r = run_mixed_concurrent(u, coll, cfg.workers, cfg.ops, seeded_docs, seeded_docs + 10_000i64, pad)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    // 10. Single-Document Deletes
+    if want_bench(cfg.suite, "delete_single", "delete") {
+        let del_n = if cfg.ops.to_i64() > seeded_docs { seeded_docs.to_u64() } else { cfg.ops }
+        let r = run_delete_single(mut conn, coll, del_n, 0i64)
+        dbtest.stats.apply_sla(mut r, cfg.min_ops, cfg.max_p99_ms)
+        results.push(r)
+    }
+
+    if !cfg.keep_data {
+        conn.drop_collection_quiet(coll)
+    }
+
+    let all_ok = true
+    let ri: u64 = 0u64
+    while ri < results.len() {
+        if !results[ri].passed { all_ok = false }
+        ri = ri + 1u64
+    }
+
+    SuiteReport {
+        target: u.redacted_display(),
+        database: u.database.clone(),
+        collection: coll,
+        server_info: info,
+        results: results,
+        all_passed: all_ok,
+    }
+}

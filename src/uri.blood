@@ -1,0 +1,183 @@
+namespace dbtest.uri
+
+@derive(Eq, Show)
+pub struct UriError {
+    msg: str,
+}
+
+pub struct MongoUri {
+    raw: str,
+    host: str,
+    port: u16,
+    database: str,
+    username: str,
+    password: str,
+    has_auth: bool,
+    auth_source: str,
+    app_name: str,
+    connect_timeout_ms: u64,
+    tls: bool,
+}
+
+priv fn pct_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+priv fn parse_host_port(hp: str) -> (str, u16) fails { UriError } {
+    let trimmed = hp.trim()
+    if trimmed.is_empty() {
+        fail UriError { msg: "missing MongoDB host in URL" }
+    }
+    if trimmed.starts_with("[") {
+        let close_i = try { trimmed.find("]")? } catch { std.NotFound { .. } => fail UriError { msg: "unclosed IPv6 host bracket" } }
+        let host = trimmed[1u64..close_i].clone()
+        let rest = trimmed[(close_i + 1u64)..trimmed.len()].clone()
+        if rest.is_empty() {
+            return (host, 27017u16)
+        }
+        if !rest.starts_with(":") {
+            fail UriError { msg: "expected :port after IPv6 host" }
+        }
+        let p_str = rest[1u64..rest.len()].clone()
+        let p_u64 = try { std.num.parse_u64(p_str)? } catch {
+            std.Malformed { .. } => fail UriError { msg: "invalid port: ${p_str}" }
+            std.Overflow { .. } => fail UriError { msg: "port out of range: ${p_str}" }
+        }
+        if p_u64 == 0u64 || p_u64 > 65535u64 {
+            fail UriError { msg: "port out of range: ${p_str}" }
+        }
+        return (host, p_u64.to_u16())
+    }
+    let colon_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { std.NotFound { .. } => .None }
+    if colon_opt is .Some(ci) {
+        let host = trimmed[0u64..ci].clone()
+        let p_str = trimmed[(ci + 1u64)..trimmed.len()].clone()
+        if host.is_empty() {
+            fail UriError { msg: "empty host before :port" }
+        }
+        let p_u64 = try { std.num.parse_u64(p_str)? } catch {
+            std.Malformed { .. } => fail UriError { msg: "invalid port: ${p_str}" }
+            std.Overflow { .. } => fail UriError { msg: "port out of range: ${p_str}" }
+        }
+        if p_u64 == 0u64 || p_u64 > 65535u64 {
+            fail UriError { msg: "port out of range: ${p_str}" }
+        }
+        return (host, p_u64.to_u16())
+    }
+    (trimmed, 27017u16)
+}
+
+pub fn parse_mongo_uri(url: str) -> MongoUri fails { UriError } {
+    if url.starts_with("mongodb+srv://") {
+        fail UriError { msg: "mongodb+srv:// DNS SRV discovery is not supported yet; pass a standard mongodb://host:port/db URL" }
+    }
+    if !url.starts_with("mongodb://") {
+        fail UriError { msg: "MongoDB URL must start with mongodb:// (got: ${url})" }
+    }
+    let rest = url[10u64..url.len()].clone()
+
+    // Split off ?query
+    let query = ""
+    let q_opt: Option<u64> = try { .Some(rest.find("?")?) } catch { std.NotFound { .. } => .None }
+    if q_opt is .Some(qi) {
+        query = rest[(qi + 1u64)..rest.len()].clone()
+        rest = rest[0u64..qi].clone()
+    }
+
+    // Split off /database
+    let database = "blood_dbtest"
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+    if slash_opt is .Some(si) {
+        let db_part = rest[(si + 1u64)..rest.len()].clone().trim()
+        if !db_part.is_empty() {
+            database = pct_decode(db_part)
+        }
+        rest = rest[0u64..si].clone()
+    }
+
+    // Split off user:pass@ (using last '@' in authority in case password has encoded chars)
+    let username = ""
+    let password = ""
+    let has_auth = false
+    let at_idx: i64 = -1i64
+    let rbytes = std.bytes.of_str(rest)
+    let bi: u64 = 0u64
+    while bi < rbytes.len() {
+        if rbytes[bi] == 64u8 { // '@'
+            at_idx = bi.to_i64()
+        }
+        bi = bi + 1u64
+    }
+    if at_idx >= 0i64 {
+        let ai = at_idx.to_u64()
+        let userinfo = rest[0u64..ai].clone()
+        rest = rest[(ai + 1u64)..rest.len()].clone()
+        has_auth = true
+        let c_opt: Option<u64> = try { .Some(userinfo.find(":")?) } catch { std.NotFound { .. } => .None }
+        if c_opt is .Some(ci) {
+            username = pct_decode(userinfo[0u64..ci].clone())
+            password = pct_decode(userinfo[(ci + 1u64)..userinfo.len()].clone())
+        } else {
+            username = pct_decode(userinfo)
+        }
+    }
+
+    // If seed list has comma-separated hosts, take the first seed host
+    let comma_opt: Option<u64> = try { .Some(rest.find(",")?) } catch { std.NotFound { .. } => .None }
+    let first_host = if comma_opt is .Some(ci) { rest[0u64..ci].clone() } else { rest }
+    let (host, port) = parse_host_port(first_host)?
+
+    // Parse query parameters
+    let auth_source = if database != "blood_dbtest" && has_auth { database.clone() } else { "admin" }
+    let app_name = "blood-dbtest"
+    let connect_timeout_ms: u64 = 5000u64
+    let tls = false
+    if !query.is_empty() {
+        let pairs = query.split("&")
+        let pi: u64 = 0u64
+        while pi < pairs.len() {
+            let pair = pairs[pi]
+            let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { std.NotFound { .. } => .None }
+            if eq_opt is .Some(ei) {
+                let k = pair[0u64..ei].clone()
+                let v = pct_decode(pair[(ei + 1u64)..pair.len()].clone())
+                if k == "authSource" && !v.is_empty() { auth_source = v }
+                else if k == "appName" && !v.is_empty() { app_name = v }
+                else if k == "connectTimeoutMS" {
+                    let parsed = try { std.num.parse_u64(v)? } catch {
+                        std.Malformed { .. } => 5000u64
+                        std.Overflow { .. } => 5000u64
+                    }
+                    if parsed > 0u64 { connect_timeout_ms = parsed }
+                } else if (k == "tls" || k == "ssl") && v == "true" {
+                    tls = true
+                }
+            }
+            pi = pi + 1u64
+        }
+    }
+
+    MongoUri {
+        raw: url.clone(),
+        host: host,
+        port: port,
+        database: database,
+        username: username,
+        password: password,
+        has_auth: has_auth,
+        auth_source: auth_source,
+        app_name: app_name,
+        connect_timeout_ms: connect_timeout_ms,
+        tls: tls,
+    }
+}
+
+pub fn MongoUri.redacted_display(u: MongoUri) -> str {
+    if u.has_auth {
+        "mongodb://${u.username}:***@${u.host}:${u.port}/${u.database}"
+    } else {
+        "mongodb://${u.host}:${u.port}/${u.database}"
+    }
+}

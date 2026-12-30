@@ -1,0 +1,125 @@
+namespace dbtest.report
+
+pub const RESET: str  = "\x1b[0m"
+pub const BOLD: str   = "\x1b[1m"
+pub const DIM: str    = "\x1b[2m"
+pub const RED: str    = "\x1b[31m"
+pub const GREEN: str  = "\x1b[32m"
+pub const YELLOW: str = "\x1b[33m"
+pub const CYAN: str   = "\x1b[36m"
+
+pub fn print(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn println(s: str) needs { std.sys.Stdio } {
+    print("${s}\n")
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let n = s.len()
+    while n + out.len() < width {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
+priv fn esc_json(s: str) -> str {
+    let a = s.replace("\\", "\\\\")
+    let b = a.replace("\"", "\\\"")
+    b.replace("\n", "\\n")
+}
+
+pub fn format_json(rep: dbtest.benchmarks.SuiteReport) -> str {
+    let out = "{\n"
+    out.push("  \"target\": \"${esc_json(rep.target)}\",\n")
+    out.push("  \"database\": \"${esc_json(rep.database)}\",\n")
+    out.push("  \"collection\": \"${esc_json(rep.collection)}\",\n")
+    out.push("  \"server\": {\n")
+    out.push("    \"topology\": \"${esc_json(rep.server_info.topology)}\",\n")
+    out.push("    \"maxWireVersion\": ${rep.server_info.max_wire_version},\n")
+    out.push("    \"maxBsonObjectSize\": ${rep.server_info.max_bson_size},\n")
+    out.push("    \"maxWriteBatchSize\": ${rep.server_info.max_write_batch},\n")
+    out.push("    \"writablePrimary\": ${if rep.server_info.is_writable_primary { "true" } else { "false" }}\n")
+    out.push("  },\n")
+    out.push("  \"passed\": ${if rep.all_passed { "true" } else { "false" }},\n")
+    out.push("  \"benchmarks\": [\n")
+
+    let i: u64 = 0u64
+    while i < rep.results.len() {
+        let r = rep.results[i]
+        let comma = if i + 1u64 < rep.results.len() { "," } else { "" }
+        out.push("    {\"name\": \"${esc_json(r.name)}\", \"ops\": ${r.ops}, \"docs\": ${r.docs}, \"errors\": ${r.errors}, \"total_ms\": ${dbtest.stats.fmt_f2(r.total_ms)}, \"ops_per_sec\": ${dbtest.stats.fmt_f1(r.ops_per_sec)}, \"docs_per_sec\": ${dbtest.stats.fmt_f1(r.docs_per_sec)}, \"min_ms\": ${dbtest.stats.fmt_f2(r.min_ms)}, \"mean_ms\": ${dbtest.stats.fmt_f2(r.mean_ms)}, \"p50_ms\": ${dbtest.stats.fmt_f2(r.p50_ms)}, \"p95_ms\": ${dbtest.stats.fmt_f2(r.p95_ms)}, \"p99_ms\": ${dbtest.stats.fmt_f2(r.p99_ms)}, \"max_ms\": ${dbtest.stats.fmt_f2(r.max_ms)}, \"passed\": ${if r.passed { "true" } else { "false" }}, \"sla\": \"${esc_json(r.sla_note)}\"}${comma}\n")
+        i = i + 1u64
+    }
+    out.push("  ]\n}\n")
+    out
+}
+
+pub fn print_table(rep: dbtest.benchmarks.SuiteReport) needs { std.sys.Stdio } {
+    println("")
+    println("${CYAN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}")
+    println(" ${BOLD}blood-dbtest${RESET}  ${DIM}MongoDB Performance Verification Harness (Native Blood Wire Protocol)${RESET}")
+    println(" ${BOLD}Target:${RESET}      ${rep.target}  ${DIM}(collection: ${rep.collection})${RESET}")
+    println(" ${BOLD}Server:${RESET}      topology=${rep.server_info.topology}  wire=v${rep.server_info.max_wire_version}  maxBson=${rep.server_info.max_bson_size}  primary=${rep.server_info.is_writable_primary}")
+    println("${CYAN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}")
+    println("")
+
+    let hdr = " ${BOLD}"
+    hdr.push(pad_right("BENCHMARK", 18u64))
+    hdr.push(pad_left("OPS", 8u64))
+    hdr.push(pad_left("OPS/S", 11u64))
+    hdr.push(pad_left("DOCS/S", 11u64))
+    hdr.push(pad_left("MEAN(ms)", 10u64))
+    hdr.push(pad_left("P50(ms)", 10u64))
+    hdr.push(pad_left("P95(ms)", 10u64))
+    hdr.push(pad_left("P99(ms)", 10u64))
+    hdr.push(pad_left("MAX(ms)", 10u64))
+    hdr.push("  STATUS${RESET}")
+    println(hdr)
+    println(" ${DIM}-----------------------------------------------------------------------------------------------------${RESET}")
+
+    let i: u64 = 0u64
+    while i < rep.results.len() {
+        let r = rep.results[i]
+        let row = " "
+        row.push(pad_right(r.name, 18u64))
+        row.push(pad_left("${r.ops}", 8u64))
+        row.push(pad_left(dbtest.stats.fmt_f1(r.ops_per_sec), 11u64))
+        row.push(pad_left(dbtest.stats.fmt_f1(r.docs_per_sec), 11u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.mean_ms), 10u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.p50_ms), 10u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.p95_ms), 10u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.p99_ms), 10u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.max_ms), 10u64))
+        if r.passed {
+            row.push("  ${GREEN}${BOLD}PASS${RESET}")
+        } else {
+            row.push("  ${RED}${BOLD}FAIL${RESET} ${DIM}(${r.sla_note})${RESET}")
+        }
+        println(row)
+        i = i + 1u64
+    }
+
+    println("")
+    if rep.all_passed {
+        println(" ${GREEN}${BOLD}✓ VERIFICATION PASSED${RESET} (${rep.results.len()} benchmarks completed with 0 SLA/op failures)")
+    } else {
+        println(" ${RED}${BOLD}✗ VERIFICATION FAILED${RESET} (one or more benchmarks failed errors or SLA thresholds)")
+    }
+    println("")
+}

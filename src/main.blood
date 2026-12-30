@@ -1,0 +1,166 @@
+namespace dbtest.main
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    dbtest.report.println("${dbtest.report.BOLD}blood-dbtest${dbtest.report.RESET} — Native MongoDB Performance Verification Harness in Blood")
+    dbtest.report.println("")
+    dbtest.report.println("${dbtest.report.BOLD}USAGE:${dbtest.report.RESET}")
+    dbtest.report.println("  blood-dbtest <MONGODB_URL> [OPTIONS]")
+    dbtest.report.println("")
+    dbtest.report.println("${dbtest.report.BOLD}EXAMPLE:${dbtest.report.RESET}")
+    dbtest.report.println("  blood-dbtest mongodb://localhost:27017/perf_test --ops 1000 --workers 8 --max-p99-ms 25")
+    dbtest.report.println("")
+    dbtest.report.println("${dbtest.report.BOLD}OPTIONS:${dbtest.report.RESET}")
+    dbtest.report.println("  --ops N               Operations per benchmark (default: 500)")
+    dbtest.report.println("  --batch N             Documents per bulk insert batch (default: 100)")
+    dbtest.report.println("  --workers N           Concurrent TCP connections for mixed_concurrent (default: 4)")
+    dbtest.report.println("  --payload-bytes N     Padding bytes per document payload (default: 256)")
+    dbtest.report.println("  --suite LIST          all | ping | write | index | read | update | agg | concurrent | delete")
+    dbtest.report.println("                        (or comma-separated benchmark names, e.g. ping_rtt,find_point)")
+    dbtest.report.println("  --db NAME             Override database name from URL")
+    dbtest.report.println("  --collection NAME     Benchmark collection name (default: blood_dbtest_bench)")
+    dbtest.report.println("  --keep-data           Do not drop the benchmark collection after finishing")
+    dbtest.report.println("  --min-ops F           SLA gate: fail if throughput drops below F ops/sec")
+    dbtest.report.println("  --max-p99-ms F        SLA gate: fail if p99 latency exceeds F milliseconds")
+    dbtest.report.println("  --json                Output machine-readable JSON report")
+    dbtest.report.println("  -h, --help            Show this help message")
+    dbtest.report.println("")
+    dbtest.report.println("${dbtest.report.BOLD}STANDARD BENCHMARKS (10):${dbtest.report.RESET}")
+    dbtest.report.println("  1. ping_rtt           Baseline round-trip command latency")
+    dbtest.report.println("  2. insert_single      Sequential single-document inserts")
+    dbtest.report.println("  3. insert_bulk        Batched bulk ingestion (4x ops docs)")
+    dbtest.report.println("  4. index_build        Composite + single-field secondary index builds")
+    dbtest.report.println("  5. find_point         Primary-key (_id) point lookups")
+    dbtest.report.println("  6. find_range         Composite-indexed range + sort + limit(20) scans")
+    dbtest.report.println("  7. update_single      Indexed in-place updates ($$inc + $$set)")
+    dbtest.report.println("  8. aggregate_group    Aggregation pipeline ($$match -> $$group -> $$sort)")
+    dbtest.report.println("  9. mixed_concurrent   Multi-worker YCSB-A mix (50% read / 30% update / 20% insert)")
+    dbtest.report.println(" 10. delete_single      Indexed single-document deletes by _id")
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> u64 fails { dbtest.uri.UriError } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail dbtest.uri.UriError { msg: "invalid integer for ${flag}: ${raw}" }
+        std.Overflow { .. } => fail dbtest.uri.UriError { msg: "integer overflow for ${flag}: ${raw}" }
+    }
+}
+
+priv fn parse_f64_arg(flag: str, raw: str) -> f64 fails { dbtest.uri.UriError } {
+    try { std.num.parse_f64(raw)? } catch {
+        std.Malformed { .. } => fail dbtest.uri.UriError { msg: "invalid number for ${flag}: ${raw}" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return 2u8
+        }
+
+        let url = ""
+        let db_override = ""
+        let cfg = dbtest.benchmarks.BenchConfig.defaults()
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" || a == "help" {
+                print_usage()
+                return 0u8
+            } else if a == "--keep-data" {
+                cfg.keep_data = true
+            } else if a == "--json" {
+                cfg.json_output = true
+            } else if a == "--ops" || a == "--batch" || a == "--workers" || a == "--payload-bytes" || a == "--suite" || a == "--db" || a == "--collection" || a == "--min-ops" || a == "--max-p99-ms" {
+                if i + 1u64 >= args.len() {
+                    dbtest.report.println("${dbtest.report.RED}Missing value for ${a}${dbtest.report.RESET}")
+                    return 2u8
+                }
+                let val = args[i + 1u64]
+                i = i + 1u64
+                let parse_err = try {
+                    if a == "--ops" { cfg.ops = parse_u64_arg(a, val)? }
+                    else if a == "--batch" { cfg.batch_size = parse_u64_arg(a, val)? }
+                    else if a == "--workers" { cfg.workers = parse_u64_arg(a, val)? }
+                    else if a == "--payload-bytes" { cfg.payload_bytes = parse_u64_arg(a, val)? }
+                    else if a == "--suite" { cfg.suite = val.clone() }
+                    else if a == "--db" { db_override = val.clone() }
+                    else if a == "--collection" { cfg.collection = val.clone() }
+                    else if a == "--min-ops" { cfg.min_ops = parse_f64_arg(a, val)? }
+                    else if a == "--max-p99-ms" { cfg.max_p99_ms = parse_f64_arg(a, val)? }
+                    ""
+                } catch {
+                    dbtest.uri.UriError { msg } => msg
+                }
+                if !parse_err.is_empty() {
+                    dbtest.report.println("${dbtest.report.RED}Argument error: ${parse_err}${dbtest.report.RESET}")
+                    return 2u8
+                }
+            } else if a.starts_with("-") {
+                dbtest.report.println("${dbtest.report.RED}Unknown option: ${a}${dbtest.report.RESET}")
+                return 2u8
+            } else if url.is_empty() {
+                url = a.clone()
+            } else {
+                dbtest.report.println("${dbtest.report.RED}Unexpected positional argument: ${a}${dbtest.report.RESET}")
+                return 2u8
+            }
+            i = i + 1u64
+        }
+
+        if url.is_empty() {
+            dbtest.report.println("${dbtest.report.RED}Error: MongoDB URL is required.${dbtest.report.RESET}")
+            dbtest.report.println("Run `blood-dbtest --help` for usage.")
+            return 2u8
+        }
+
+        let uri = try {
+            dbtest.uri.parse_mongo_uri(url)?
+        } catch {
+            dbtest.uri.UriError { msg } => {
+                dbtest.report.println("${dbtest.report.RED}Invalid MongoDB URL: ${msg}${dbtest.report.RESET}")
+                return 2u8
+            }
+        }
+        if !db_override.is_empty() {
+            uri.database = db_override
+        }
+
+        if !cfg.json_output {
+            dbtest.report.println("${dbtest.report.DIM}Connecting to ${uri.redacted_display()} (ops=${cfg.ops}, batch=${cfg.batch_size}, workers=${cfg.workers}, payload=${cfg.payload_bytes}B)...${dbtest.report.RESET}")
+        }
+
+        let rep = try {
+            dbtest.benchmarks.run_suite(uri, cfg)?
+        } catch {
+            dbtest.mongo.MongoError.Network { msg } => {
+                dbtest.report.println("${dbtest.report.RED}Network error: ${msg}${dbtest.report.RESET}")
+                return 1u8
+            }
+            dbtest.mongo.MongoError.Protocol { msg } => {
+                dbtest.report.println("${dbtest.report.RED}Wire protocol error: ${msg}${dbtest.report.RESET}")
+                return 1u8
+            }
+            dbtest.mongo.MongoError.Auth { msg } => {
+                dbtest.report.println("${dbtest.report.RED}Authentication error: ${msg}${dbtest.report.RESET}")
+                return 1u8
+            }
+            dbtest.mongo.MongoError.CommandFailed { code, errmsg } => {
+                dbtest.report.println("${dbtest.report.RED}MongoDB command failed (code ${code}): ${errmsg}${dbtest.report.RESET}")
+                return 1u8
+            }
+            dbtest.mongo.MongoError.Unsupported { msg } => {
+                dbtest.report.println("${dbtest.report.RED}Unsupported option: ${msg}${dbtest.report.RESET}")
+                return 1u8
+            }
+        }
+
+        if cfg.json_output {
+            dbtest.report.print(dbtest.report.format_json(rep))
+        } else {
+            dbtest.report.print_table(rep)
+        }
+        if rep.all_passed { 0u8 } else { 1u8 }
+    }
+}
