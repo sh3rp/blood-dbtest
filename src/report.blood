@@ -182,3 +182,256 @@ pub fn print_table(rep: dbtest.benchmarks.SuiteReport) needs { std.sys.Stdio } {
     }
     println("")
 }
+
+// ---------- Two-Endpoint Side-by-Side Performance Comparison ----------
+
+pub struct CompareRow {
+    name: str,
+    a_ops_per_sec: f64,
+    b_ops_per_sec: f64,
+    a_docs_per_sec: f64,
+    b_docs_per_sec: f64,
+    ops_ratio: f64,
+    a_p50_ms: f64,
+    b_p50_ms: f64,
+    a_p99_ms: f64,
+    b_p99_ms: f64,
+    winner: str,
+    a_passed: bool,
+    b_passed: bool,
+}
+
+pub struct CompareSummary {
+    label_a: str,
+    label_b: str,
+    rows: Vec<CompareRow>,
+    wins_a: u64,
+    wins_b: u64,
+    ties: u64,
+    geomean_ratio_b_over_a: f64,
+    all_passed: bool,
+}
+
+priv fn truncate_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    if max_len <= 1u64 { return s[0u64..max_len].clone() }
+    let cut = s.floor_char_boundary(max_len - 1u64)
+    let out = s[0u64..cut].clone()
+    out.push("~")
+    out
+}
+
+priv fn find_bench_result(results: Vec<dbtest.stats.BenchResult>, name: str) -> Option<dbtest.stats.BenchResult> {
+    let i: u64 = 0u64
+    while i < results.len() {
+        if results[i].name == name {
+            return .Some(results[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn build_comparison(
+    label_a: str,
+    rep_a: dbtest.benchmarks.SuiteReport,
+    label_b: str,
+    rep_b: dbtest.benchmarks.SuiteReport
+) -> CompareSummary {
+    let rows: Vec<CompareRow> = Vec.with_capacity(rep_a.results.len())
+    let wins_a: u64 = 0u64
+    let wins_b: u64 = 0u64
+    let ties: u64 = 0u64
+    let ln_sum: f64 = 0.0
+    let ratio_cnt: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < rep_a.results.len() {
+        let ra = rep_a.results[i]
+        if find_bench_result(rep_b.results, ra.name) is .Some(rb) {
+            let ratio = if ra.ops_per_sec > 0.0 && rb.ops_per_sec > 0.0 {
+                rb.ops_per_sec / ra.ops_per_sec
+            } else {
+                0.0
+            }
+            if ratio > 0.0 {
+                ln_sum = ln_sum + std.f64.ln(ratio)
+                ratio_cnt = ratio_cnt + 1u64
+            }
+            let winner = if ra.passed && !rb.passed {
+                wins_a = wins_a + 1u64
+                "A"
+            } else if !ra.passed && rb.passed {
+                wins_b = wins_b + 1u64
+                "B"
+            } else if ratio >= 1.05 {
+                wins_b = wins_b + 1u64
+                "B"
+            } else if ratio > 0.0 && ratio <= 0.95 {
+                wins_a = wins_a + 1u64
+                "A"
+            } else {
+                ties = ties + 1u64
+                "tie"
+            }
+            rows.push(CompareRow {
+                name: ra.name.clone(),
+                a_ops_per_sec: ra.ops_per_sec,
+                b_ops_per_sec: rb.ops_per_sec,
+                a_docs_per_sec: ra.docs_per_sec,
+                b_docs_per_sec: rb.docs_per_sec,
+                ops_ratio: ratio,
+                a_p50_ms: ra.p50_ms,
+                b_p50_ms: rb.p50_ms,
+                a_p99_ms: ra.p99_ms,
+                b_p99_ms: rb.p99_ms,
+                winner: winner,
+                a_passed: ra.passed,
+                b_passed: rb.passed,
+            })
+        }
+        i = i + 1u64
+    }
+
+    let geomean = if ratio_cnt > 0u64 {
+        std.f64.exp(ln_sum / ratio_cnt.to_f64())
+    } else {
+        1.0
+    }
+
+    CompareSummary {
+        label_a: label_a.clone(),
+        label_b: label_b.clone(),
+        rows: rows,
+        wins_a: wins_a,
+        wins_b: wins_b,
+        ties: ties,
+        geomean_ratio_b_over_a: geomean,
+        all_passed: rep_a.all_passed && rep_b.all_passed,
+    }
+}
+
+pub fn format_comparison_json(
+    label_a: str,
+    rep_a: dbtest.benchmarks.SuiteReport,
+    label_b: str,
+    rep_b: dbtest.benchmarks.SuiteReport
+) -> str {
+    let cmp = build_comparison(label_a, rep_a, label_b, rep_b)
+    let out = "{\n"
+    out.push("  \"mode\": \"compare\",\n")
+    out.push("  \"label_a\": \"${esc_json(cmp.label_a)}\",\n")
+    out.push("  \"label_b\": \"${esc_json(cmp.label_b)}\",\n")
+    out.push("  \"passed\": ${if cmp.all_passed { "true" } else { "false" }},\n")
+    out.push("  \"summary\": {\n")
+    out.push("    \"wins_a\": ${cmp.wins_a},\n")
+    out.push("    \"wins_b\": ${cmp.wins_b},\n")
+    out.push("    \"ties\": ${cmp.ties},\n")
+    out.push("    \"geomean_ops_ratio_b_over_a\": ${dbtest.stats.fmt_f2(cmp.geomean_ratio_b_over_a)}\n")
+    out.push("  },\n")
+    out.push("  \"comparisons\": [\n")
+    let i: u64 = 0u64
+    while i < cmp.rows.len() {
+        let r = cmp.rows[i]
+        let comma = if i + 1u64 < cmp.rows.len() { "," } else { "" }
+        out.push("    {\"name\": \"${esc_json(r.name)}\", \"a_ops_per_sec\": ${dbtest.stats.fmt_f1(r.a_ops_per_sec)}, \"b_ops_per_sec\": ${dbtest.stats.fmt_f1(r.b_ops_per_sec)}, \"a_docs_per_sec\": ${dbtest.stats.fmt_f1(r.a_docs_per_sec)}, \"b_docs_per_sec\": ${dbtest.stats.fmt_f1(r.b_docs_per_sec)}, \"ops_ratio_b_over_a\": ${dbtest.stats.fmt_f2(r.ops_ratio)}, \"a_p50_ms\": ${dbtest.stats.fmt_f2(r.a_p50_ms)}, \"b_p50_ms\": ${dbtest.stats.fmt_f2(r.b_p50_ms)}, \"a_p99_ms\": ${dbtest.stats.fmt_f2(r.a_p99_ms)}, \"b_p99_ms\": ${dbtest.stats.fmt_f2(r.b_p99_ms)}, \"winner\": \"${esc_json(r.winner)}\", \"a_passed\": ${if r.a_passed { "true" } else { "false" }}, \"b_passed\": ${if r.b_passed { "true" } else { "false" }}}${comma}\n")
+        i = i + 1u64
+    }
+    out.push("  ],\n")
+    out.push("  \"target_a\": ")
+    out.push(format_json(rep_a).trim())
+    out.push(",\n")
+    out.push("  \"target_b\": ")
+    out.push(format_json(rep_b).trim())
+    out.push("\n}\n")
+    out
+}
+
+pub fn print_comparison_table(
+    label_a: str,
+    rep_a: dbtest.benchmarks.SuiteReport,
+    label_b: str,
+    rep_b: dbtest.benchmarks.SuiteReport
+) needs { std.sys.Stdio } {
+    let cmp = build_comparison(label_a, rep_a, label_b, rep_b)
+    let short_a = truncate_str(label_a, 14u64)
+    let short_b = truncate_str(label_b, 14u64)
+
+    println("")
+    println("${CYAN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}")
+    println(" ${BOLD}blood-dbtest${RESET}  ${DIM}Side-by-Side MongoDB Performance Comparison Report${RESET}")
+    println(" ${BOLD}Target A (${label_a}):${RESET}  ${rep_a.target}  ${DIM}[${rep_a.server_info.topology}, wire=v${rep_a.server_info.max_wire_version}]${RESET}")
+    println(" ${BOLD}Target B (${label_b}):${RESET}  ${rep_b.target}  ${DIM}[${rep_b.server_info.topology}, wire=v${rep_b.server_info.max_wire_version}]${RESET}")
+    println("${CYAN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}")
+    println("")
+
+    let hdr = " ${BOLD}"
+    hdr.push(pad_right("BENCHMARK", 18u64))
+    hdr.push(pad_left("A OPS/S", 11u64))
+    hdr.push(pad_left("B OPS/S", 11u64))
+    hdr.push(pad_left("B/A", 9u64))
+    hdr.push(pad_left("A P50(ms)", 11u64))
+    hdr.push(pad_left("B P50(ms)", 11u64))
+    hdr.push(pad_left("A P99(ms)", 11u64))
+    hdr.push(pad_left("B P99(ms)", 11u64))
+    hdr.push("  WINNER${RESET}")
+    println(hdr)
+    println(" ${DIM}---------------------------------------------------------------------------------------------------------------------${RESET}")
+
+    let i: u64 = 0u64
+    while i < cmp.rows.len() {
+        let r = cmp.rows[i]
+        let ratio_str = if r.ops_ratio > 0.0 { "${dbtest.stats.fmt_f2(r.ops_ratio)}x" } else { "n/a" }
+        let ratio_color = if r.ops_ratio >= 1.05 { GREEN } else if r.ops_ratio > 0.0 && r.ops_ratio <= 0.95 { YELLOW } else { DIM }
+        let winner_str = if r.winner == "B" {
+            if !r.a_passed {
+                "${GREEN}${BOLD}${short_b}${RESET} ${DIM}(A fail)${RESET}"
+            } else {
+                "${GREEN}${BOLD}${short_b}${RESET} ${DIM}(${dbtest.stats.fmt_f2(r.ops_ratio)}x)${RESET}"
+            }
+        } else if r.winner == "A" {
+            if !r.b_passed {
+                "${YELLOW}${BOLD}${short_a}${RESET} ${DIM}(B fail)${RESET}"
+            } else {
+                let inv = if r.ops_ratio > 0.0 { 1.0 / r.ops_ratio } else { 0.0 }
+                "${YELLOW}${BOLD}${short_a}${RESET} ${DIM}(${dbtest.stats.fmt_f2(inv)}x)${RESET}"
+            }
+        } else {
+            "${DIM}tie (~1.00x)${RESET}"
+        }
+
+        let row = " "
+        row.push(pad_right(r.name, 18u64))
+        row.push(pad_left(dbtest.stats.fmt_f1(r.a_ops_per_sec), 11u64))
+        row.push(pad_left(dbtest.stats.fmt_f1(r.b_ops_per_sec), 11u64))
+        row.push("${ratio_color}${BOLD}")
+        row.push(pad_left(ratio_str, 9u64))
+        row.push("${RESET}")
+        row.push(pad_left(dbtest.stats.fmt_f2(r.a_p50_ms), 11u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.b_p50_ms), 11u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.a_p99_ms), 11u64))
+        row.push(pad_left(dbtest.stats.fmt_f2(r.b_p99_ms), 11u64))
+        row.push("  ")
+        row.push(winner_str)
+        println(row)
+        i = i + 1u64
+    }
+
+    println("")
+    let gm_desc = if cmp.geomean_ratio_b_over_a >= 1.05 {
+        "${GREEN}${BOLD}${label_b} is ${dbtest.stats.fmt_f2(cmp.geomean_ratio_b_over_a)}x faster overall${RESET}"
+    } else if cmp.geomean_ratio_b_over_a > 0.0 && cmp.geomean_ratio_b_over_a <= 0.95 {
+        let inv = 1.0 / cmp.geomean_ratio_b_over_a
+        "${YELLOW}${BOLD}${label_a} is ${dbtest.stats.fmt_f2(inv)}x faster overall${RESET}"
+    } else {
+        "${DIM}overall throughput within 5% (${dbtest.stats.fmt_f2(cmp.geomean_ratio_b_over_a)}x)${RESET}"
+    }
+    println(" ${BOLD}Summary:${RESET}  ${YELLOW}${label_a} won ${cmp.wins_a}${RESET}  |  ${GREEN}${label_b} won ${cmp.wins_b}${RESET}  |  ${DIM}tie ${cmp.ties}${RESET}   (${gm_desc}, geomean B/A=${dbtest.stats.fmt_f2(cmp.geomean_ratio_b_over_a)}x)")
+
+    if cmp.all_passed {
+        println(" ${GREEN}${BOLD}✓ COMPARISON COMPLETE${RESET} (both endpoints passed all ${cmp.rows.len()} benchmarks with 0 SLA/op failures)")
+    } else {
+        println(" ${RED}${BOLD}✗ COMPARISON COMPLETED WITH FAILURES${RESET} (A passed=${rep_a.all_passed}, B passed=${rep_b.all_passed})")
+    }
+    println("")
+}

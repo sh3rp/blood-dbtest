@@ -320,16 +320,20 @@ pub fn MongoConn.insert_docs(mut c: MongoConn, coll: str, move docs: Vec<dbtest.
     resp.get_i64("n") ?? 0i64
 }
 
-pub fn MongoConn.find_docs(
+pub fn MongoConn.find_docs_with_proj(
     mut c: MongoConn,
     coll: str,
     move filter: dbtest.bson.BsonDoc,
+    move proj_doc: Option<dbtest.bson.BsonDoc>,
     move sort_doc: Option<dbtest.bson.BsonDoc>,
     limit: i32
 ) -> u64 needs { std.sys.Net } fails { MongoError } {
     let cmd = dbtest.bson.BsonDoc.new()
     cmd.push_str("find", coll)
     cmd.push_doc("filter", move filter)
+    if proj_doc is .Some(p) {
+        cmd.push_doc("projection", move p)
+    }
     if sort_doc is .Some(s) {
         cmd.push_doc("sort", move s)
     }
@@ -344,16 +348,88 @@ pub fn MongoConn.find_docs(
     }
 }
 
-pub fn MongoConn.update_one(
+pub fn MongoConn.find_docs(
     mut c: MongoConn,
     coll: str,
     move filter: dbtest.bson.BsonDoc,
-    move update: dbtest.bson.BsonDoc
+    move sort_doc: Option<dbtest.bson.BsonDoc>,
+    limit: i32
+) -> u64 needs { std.sys.Net } fails { MongoError } {
+    c.find_docs_with_proj(coll, move filter, .None, move sort_doc, limit)?
+}
+
+pub fn MongoConn.find_and_paginate(
+    mut c: MongoConn,
+    coll: str,
+    move filter: dbtest.bson.BsonDoc,
+    batch_size: i32,
+    limit: i32
+) -> u64 needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("find", coll)
+    cmd.push_doc("filter", move filter)
+    cmd.push_i32("batchSize", batch_size)
+    if limit > 0i32 {
+        cmd.push_i32("limit", limit)
+    }
+    cmd.push_bool("singleBatch", false)
+    let resp = c.command(c.db.clone(), move cmd)?
+    let total: u64 = 0u64
+    let cid: i64 = 0i64
+    if resp.get_doc("cursor") is .Some(cur) {
+        total = total + (cur.get_array_len("firstBatch") ?? 0u64)
+        cid = cur.get_i64("id") ?? 0i64
+    }
+    let guard: u64 = 0u64
+    while cid != 0i64 && guard < 100u64 {
+        let gm = dbtest.bson.BsonDoc.new()
+        gm.push_i64("getMore", cid)
+        gm.push_str("collection", coll)
+        gm.push_i32("batchSize", batch_size)
+        let gm_resp = c.command(c.db.clone(), move gm)?
+        if gm_resp.get_doc("cursor") is .Some(cur2) {
+            total = total + (cur2.get_array_len("nextBatch") ?? 0u64)
+            cid = cur2.get_i64("id") ?? 0i64
+        } else {
+            cid = 0i64
+        }
+        guard = guard + 1u64
+    }
+    total
+}
+
+pub fn MongoConn.count_docs(mut c: MongoConn, coll: str, move query: dbtest.bson.BsonDoc) -> i64 needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("count", coll)
+    cmd.push_doc("query", move query)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.get_i64("n") ?? 0i64
+}
+
+pub fn MongoConn.distinct_vals(mut c: MongoConn, coll: str, key: str, move query: dbtest.bson.BsonDoc) -> u64 needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("distinct", coll)
+    cmd.push_str("key", key)
+    cmd.push_doc("query", move query)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.get_array_len("values") ?? 0u64
+}
+
+pub fn MongoConn.update_ex(
+    mut c: MongoConn,
+    coll: str,
+    move filter: dbtest.bson.BsonDoc,
+    move update: dbtest.bson.BsonDoc,
+    multi: bool,
+    upsert: bool
 ) -> i64 needs { std.sys.Net } fails { MongoError } {
     let u_spec = dbtest.bson.BsonDoc.new()
     u_spec.push_doc("q", move filter)
     u_spec.push_doc("u", move update)
-    u_spec.push_bool("multi", false)
+    u_spec.push_bool("multi", multi)
+    if upsert {
+        u_spec.push_bool("upsert", true)
+    }
 
     let updates: Vec<dbtest.bson.BsonVal> = Vec.new()
     updates.push(dbtest.bson.BsonVal.Doc(move u_spec))
@@ -362,13 +438,53 @@ pub fn MongoConn.update_one(
     cmd.push_str("update", coll)
     cmd.push_array("updates", move updates)
     let resp = c.command(c.db.clone(), move cmd)?
-    resp.get_i64("nModified") ?? (resp.get_i64("n") ?? 0i64)
+    resp.get_i64("n") ?? (resp.get_i64("nModified") ?? 0i64)
+}
+
+pub fn MongoConn.update_one(
+    mut c: MongoConn,
+    coll: str,
+    move filter: dbtest.bson.BsonDoc,
+    move update: dbtest.bson.BsonDoc
+) -> i64 needs { std.sys.Net } fails { MongoError } {
+    c.update_ex(coll, move filter, move update, false, false)?
+}
+
+pub fn MongoConn.find_and_modify(
+    mut c: MongoConn,
+    coll: str,
+    move query: dbtest.bson.BsonDoc,
+    move update: dbtest.bson.BsonDoc,
+    return_new: bool
+) -> bool needs { std.sys.Net } fails { MongoError } {
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("findAndModify", coll)
+    cmd.push_doc("query", move query)
+    cmd.push_doc("update", move update)
+    cmd.push_bool("new", return_new)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.is_ok()
 }
 
 pub fn MongoConn.delete_one(mut c: MongoConn, coll: str, move filter: dbtest.bson.BsonDoc) -> i64 needs { std.sys.Net } fails { MongoError } {
     let d_spec = dbtest.bson.BsonDoc.new()
     d_spec.push_doc("q", move filter)
     d_spec.push_i32("limit", 1i32)
+
+    let deletes: Vec<dbtest.bson.BsonVal> = Vec.new()
+    deletes.push(dbtest.bson.BsonVal.Doc(move d_spec))
+
+    let cmd = dbtest.bson.BsonDoc.new()
+    cmd.push_str("delete", coll)
+    cmd.push_array("deletes", move deletes)
+    let resp = c.command(c.db.clone(), move cmd)?
+    resp.get_i64("n") ?? 0i64
+}
+
+pub fn MongoConn.delete_many(mut c: MongoConn, coll: str, move filter: dbtest.bson.BsonDoc) -> i64 needs { std.sys.Net } fails { MongoError } {
+    let d_spec = dbtest.bson.BsonDoc.new()
+    d_spec.push_doc("q", move filter)
+    d_spec.push_i32("limit", 0i32)
 
     let deletes: Vec<dbtest.bson.BsonVal> = Vec.new()
     deletes.push(dbtest.bson.BsonVal.Doc(move d_spec))

@@ -5,11 +5,17 @@ priv fn print_usage() needs { std.sys.Stdio } {
     dbtest.report.println("")
     dbtest.report.println("${dbtest.report.BOLD}USAGE:${dbtest.report.RESET}")
     dbtest.report.println("  blood-dbtest <MONGODB_URL> [OPTIONS]")
+    dbtest.report.println("  blood-dbtest <MONGODB_URL_A> <MONGODB_URL_B> [OPTIONS]")
+    dbtest.report.println("  blood-dbtest <MONGODB_URL_A> --compare <MONGODB_URL_B> [OPTIONS]")
     dbtest.report.println("")
-    dbtest.report.println("${dbtest.report.BOLD}EXAMPLE:${dbtest.report.RESET}")
+    dbtest.report.println("${dbtest.report.BOLD}EXAMPLES:${dbtest.report.RESET}")
     dbtest.report.println("  blood-dbtest mongodb://localhost:27017/perf_test --ops 1000 --workers 8 --max-p99-ms 25")
+    dbtest.report.println("  blood-dbtest mongodb://zoe.ts.shep.run:9999/perf mongodb://zoe.ts.shep.run:27017/perf --label-a mongo --label-b bloodb")
     dbtest.report.println("")
     dbtest.report.println("${dbtest.report.BOLD}OPTIONS:${dbtest.report.RESET}")
+    dbtest.report.println("  --compare URL         Second MongoDB URL to benchmark side-by-side")
+    dbtest.report.println("  --label-a NAME        Display label for Target A in comparison reports")
+    dbtest.report.println("  --label-b NAME        Display label for Target B in comparison reports")
     dbtest.report.println("  --ops N               Operations per benchmark (default: 500)")
     dbtest.report.println("  --batch N             Documents per bulk insert batch (default: 100)")
     dbtest.report.println("  --workers N           Concurrent TCP connections for mixed_concurrent (default: 4)")
@@ -25,17 +31,27 @@ priv fn print_usage() needs { std.sys.Stdio } {
     dbtest.report.println("  --no-progress         Disable live progress status bar")
     dbtest.report.println("  -h, --help            Show this help message")
     dbtest.report.println("")
-    dbtest.report.println("${dbtest.report.BOLD}STANDARD BENCHMARKS (10):${dbtest.report.RESET}")
+    dbtest.report.println("${dbtest.report.BOLD}STANDARD BENCHMARKS (20):${dbtest.report.RESET}")
     dbtest.report.println("  1. ping_rtt           Baseline round-trip command latency")
     dbtest.report.println("  2. insert_single      Sequential single-document inserts")
     dbtest.report.println("  3. insert_bulk        Batched bulk ingestion (4x ops docs)")
-    dbtest.report.println("  4. index_build        Composite + single-field secondary index builds")
-    dbtest.report.println("  5. find_point         Primary-key (_id) point lookups")
-    dbtest.report.println("  6. find_range         Composite-indexed range + sort + limit(20) scans")
-    dbtest.report.println("  7. update_single      Indexed in-place updates ($$inc + $$set)")
-    dbtest.report.println("  8. aggregate_group    Aggregation pipeline ($$match -> $$group -> $$sort)")
-    dbtest.report.println("  9. mixed_concurrent   Multi-worker YCSB-A mix (50% read / 30% update / 20% insert)")
-    dbtest.report.println(" 10. delete_single      Indexed single-document deletes by _id")
+    dbtest.report.println("  4. large_doc_insert   Batched 8KB nested documents with arrays")
+    dbtest.report.println("  5. index_build        Composite + single-field secondary index builds")
+    dbtest.report.println("  6. find_point         Primary-key (_id) point lookups")
+    dbtest.report.println("  7. find_projected     Primary-key lookups with selective field projection")
+    dbtest.report.println("  8. find_in_batch      Multi-key $$in batch lookups (10 IDs/query)")
+    dbtest.report.println("  9. find_range         Composite-indexed range + sort + limit(20) scans")
+    dbtest.report.println(" 10. cursor_paginate    Multi-batch server cursor iteration (find + getMore)")
+    dbtest.report.println(" 11. count_distinct     Filtered count & distinct cardinality queries")
+    dbtest.report.println(" 12. update_single      Indexed in-place updates ($$inc + $$set)")
+    dbtest.report.println(" 13. update_multi       Indexed multi-document updates (multi: true)")
+    dbtest.report.println(" 14. upsert_mixed       50% insert / 50% update idempotent upserts")
+    dbtest.report.println(" 15. find_and_modify    Atomic findAndModify read-modify-write (new: true)")
+    dbtest.report.println(" 16. aggregate_group    Aggregation pipeline ($$match -> $$group -> $$sort)")
+    dbtest.report.println(" 17. read_concurrent    Multi-worker YCSB-C 100% concurrent reads")
+    dbtest.report.println(" 18. mixed_concurrent   Multi-worker YCSB-A mix (50% read / 30% update / 20% insert)")
+    dbtest.report.println(" 19. delete_single      Indexed single-document deletes by _id")
+    dbtest.report.println(" 20. delete_bulk        Batched multi-document deletes ($$in, limit: 0)")
 }
 
 priv fn parse_u64_arg(flag: str, raw: str) -> u64 fails { dbtest.uri.UriError } {
@@ -51,6 +67,36 @@ priv fn parse_f64_arg(flag: str, raw: str) -> f64 fails { dbtest.uri.UriError } 
     }
 }
 
+priv fn default_endpoint_label(u: dbtest.uri.MongoUri, other: dbtest.uri.MongoUri, fallback: str) -> str {
+    if u.host != other.host || u.port != other.port {
+        return "${u.host}:${u.port}"
+    }
+    if u.database != other.database {
+        return "${u.host}:${u.port}/${u.database}"
+    }
+    fallback.clone()
+}
+
+priv fn print_mongo_error(prefix: str, err: dbtest.mongo.MongoError) needs { std.sys.Stdio } {
+    match err {
+        dbtest.mongo.MongoError.Network { msg } => {
+            dbtest.report.println("${dbtest.report.RED}${prefix}Network error: ${msg}${dbtest.report.RESET}")
+        }
+        dbtest.mongo.MongoError.Protocol { msg } => {
+            dbtest.report.println("${dbtest.report.RED}${prefix}Wire protocol error: ${msg}${dbtest.report.RESET}")
+        }
+        dbtest.mongo.MongoError.Auth { msg } => {
+            dbtest.report.println("${dbtest.report.RED}${prefix}Authentication error: ${msg}${dbtest.report.RESET}")
+        }
+        dbtest.mongo.MongoError.CommandFailed { code, errmsg } => {
+            dbtest.report.println("${dbtest.report.RED}${prefix}MongoDB command failed (code ${code}): ${errmsg}${dbtest.report.RESET}")
+        }
+        dbtest.mongo.MongoError.Unsupported { msg } => {
+            dbtest.report.println("${dbtest.report.RED}${prefix}Unsupported option: ${msg}${dbtest.report.RESET}")
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -60,6 +106,9 @@ pub fn main() -> u8 {
         }
 
         let url = ""
+        let url_b = ""
+        let label_a = ""
+        let label_b = ""
         let db_override = ""
         let cfg = dbtest.benchmarks.BenchConfig.defaults()
 
@@ -76,7 +125,7 @@ pub fn main() -> u8 {
                 cfg.show_progress = false
             } else if a == "--no-progress" {
                 cfg.show_progress = false
-            } else if a == "--ops" || a == "--batch" || a == "--workers" || a == "--payload-bytes" || a == "--suite" || a == "--db" || a == "--collection" || a == "--min-ops" || a == "--max-p99-ms" {
+            } else if a == "--compare" || a == "--label-a" || a == "--label-b" || a == "--ops" || a == "--batch" || a == "--workers" || a == "--payload-bytes" || a == "--suite" || a == "--db" || a == "--collection" || a == "--min-ops" || a == "--max-p99-ms" {
                 if i + 1u64 >= args.len() {
                     dbtest.report.println("${dbtest.report.RED}Missing value for ${a}${dbtest.report.RESET}")
                     return 2u8
@@ -84,7 +133,10 @@ pub fn main() -> u8 {
                 let val = args[i + 1u64]
                 i = i + 1u64
                 let parse_err = try {
-                    if a == "--ops" { cfg.ops = parse_u64_arg(a, val)? }
+                    if a == "--compare" { url_b = val.clone() }
+                    else if a == "--label-a" { label_a = val.clone() }
+                    else if a == "--label-b" { label_b = val.clone() }
+                    else if a == "--ops" { cfg.ops = parse_u64_arg(a, val)? }
                     else if a == "--batch" { cfg.batch_size = parse_u64_arg(a, val)? }
                     else if a == "--workers" { cfg.workers = parse_u64_arg(a, val)? }
                     else if a == "--payload-bytes" { cfg.payload_bytes = parse_u64_arg(a, val)? }
@@ -106,6 +158,8 @@ pub fn main() -> u8 {
                 return 2u8
             } else if url.is_empty() {
                 url = a.clone()
+            } else if url_b.is_empty() {
+                url_b = a.clone()
             } else {
                 dbtest.report.println("${dbtest.report.RED}Unexpected positional argument: ${a}${dbtest.report.RESET}")
                 return 2u8
@@ -128,34 +182,69 @@ pub fn main() -> u8 {
             }
         }
         if !db_override.is_empty() {
-            uri.database = db_override
+            uri.database = db_override.clone()
         }
 
+        // ---------- Two-Endpoint Comparison Mode ----------
+        if !url_b.is_empty() {
+            let uri_b = try {
+                dbtest.uri.parse_mongo_uri(url_b)?
+            } catch {
+                dbtest.uri.UriError { msg } => {
+                    dbtest.report.println("${dbtest.report.RED}Invalid second MongoDB URL: ${msg}${dbtest.report.RESET}")
+                    return 2u8
+                }
+            }
+            if !db_override.is_empty() {
+                uri_b.database = db_override.clone()
+            }
+
+            let eff_label_a = if label_a.is_empty() { default_endpoint_label(uri, uri_b, "target_a") } else { label_a }
+            let eff_label_b = if label_b.is_empty() { default_endpoint_label(uri_b, uri, "target_b") } else { label_b }
+
+            if !cfg.json_output {
+                dbtest.report.println("${dbtest.report.BOLD}${dbtest.report.CYAN}[1/2] Target A (${eff_label_a}):${dbtest.report.RESET} ${dbtest.report.DIM}${uri.redacted_display()} (ops=${cfg.ops}, batch=${cfg.batch_size}, workers=${cfg.workers}, payload=${cfg.payload_bytes}B)...${dbtest.report.RESET}")
+            }
+            let res_a = try dbtest.benchmarks.run_suite(uri, cfg)
+            let rep_a = match res_a {
+                .Ok(r) => r,
+                .Err(e) => {
+                    print_mongo_error("[Target A: ${eff_label_a}] ", e)
+                    return 1u8
+                }
+            }
+
+            if !cfg.json_output {
+                dbtest.report.println("")
+                dbtest.report.println("${dbtest.report.BOLD}${dbtest.report.CYAN}[2/2] Target B (${eff_label_b}):${dbtest.report.RESET} ${dbtest.report.DIM}${uri_b.redacted_display()} (ops=${cfg.ops}, batch=${cfg.batch_size}, workers=${cfg.workers}, payload=${cfg.payload_bytes}B)...${dbtest.report.RESET}")
+            }
+            let res_b = try dbtest.benchmarks.run_suite(uri_b, cfg)
+            let rep_b = match res_b {
+                .Ok(r) => r,
+                .Err(e) => {
+                    print_mongo_error("[Target B: ${eff_label_b}] ", e)
+                    return 1u8
+                }
+            }
+
+            if cfg.json_output {
+                dbtest.report.print(dbtest.report.format_comparison_json(eff_label_a, rep_a, eff_label_b, rep_b))
+            } else {
+                dbtest.report.print_comparison_table(eff_label_a, rep_a, eff_label_b, rep_b)
+            }
+            return if rep_a.all_passed && rep_b.all_passed { 0u8 } else { 1u8 }
+        }
+
+        // ---------- Single-Endpoint Mode ----------
         if !cfg.json_output {
             dbtest.report.println("${dbtest.report.DIM}Connecting to ${uri.redacted_display()} (ops=${cfg.ops}, batch=${cfg.batch_size}, workers=${cfg.workers}, payload=${cfg.payload_bytes}B)...${dbtest.report.RESET}")
         }
 
-        let rep = try {
-            dbtest.benchmarks.run_suite(uri, cfg)?
-        } catch {
-            dbtest.mongo.MongoError.Network { msg } => {
-                dbtest.report.println("${dbtest.report.RED}Network error: ${msg}${dbtest.report.RESET}")
-                return 1u8
-            }
-            dbtest.mongo.MongoError.Protocol { msg } => {
-                dbtest.report.println("${dbtest.report.RED}Wire protocol error: ${msg}${dbtest.report.RESET}")
-                return 1u8
-            }
-            dbtest.mongo.MongoError.Auth { msg } => {
-                dbtest.report.println("${dbtest.report.RED}Authentication error: ${msg}${dbtest.report.RESET}")
-                return 1u8
-            }
-            dbtest.mongo.MongoError.CommandFailed { code, errmsg } => {
-                dbtest.report.println("${dbtest.report.RED}MongoDB command failed (code ${code}): ${errmsg}${dbtest.report.RESET}")
-                return 1u8
-            }
-            dbtest.mongo.MongoError.Unsupported { msg } => {
-                dbtest.report.println("${dbtest.report.RED}Unsupported option: ${msg}${dbtest.report.RESET}")
+        let res = try dbtest.benchmarks.run_suite(uri, cfg)
+        let rep = match res {
+            .Ok(r) => r,
+            .Err(e) => {
+                print_mongo_error("", e)
                 return 1u8
             }
         }

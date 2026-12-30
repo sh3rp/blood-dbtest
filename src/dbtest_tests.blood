@@ -170,9 +170,33 @@ priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
             row.push_i64("score", 99i64)
             batch.push(dbtest.bson.BsonVal.Doc(move row))
             let cur = dbtest.bson.BsonDoc.new()
-            cur.push_i64("id", 0i64)
+            // Return cursor id 42 for non-singleBatch find so getMore pagination is exercised end-to-end!
+            let is_paginated = req.get_str("find").is_some() && !(req.get_bool("singleBatch") ?? true)
+            cur.push_i64("id", if is_paginated { 42i64 } else { 0i64 })
             cur.push_array("firstBatch", move batch)
             resp.push_doc("cursor", move cur)
+        } else if req.get_i64("getMore").is_some() {
+            let batch: Vec<dbtest.bson.BsonVal> = Vec.new()
+            let row = dbtest.bson.BsonDoc.new()
+            row.push_i64("_id", 2i64)
+            row.push_i64("score", 88i64)
+            batch.push(dbtest.bson.BsonVal.Doc(move row))
+            let cur = dbtest.bson.BsonDoc.new()
+            cur.push_i64("id", 0i64)
+            cur.push_array("nextBatch", move batch)
+            resp.push_doc("cursor", move cur)
+        } else if req.get_str("count").is_some() {
+            resp.push_i64("n", 10i64)
+        } else if req.get_str("distinct").is_some() {
+            let vals: Vec<dbtest.bson.BsonVal> = Vec.new()
+            vals.push(dbtest.bson.BsonVal.Str("tenant_0"))
+            vals.push(dbtest.bson.BsonVal.Str("tenant_1"))
+            resp.push_array("values", move vals)
+        } else if req.get_str("findAndModify").is_some() {
+            let val = dbtest.bson.BsonDoc.new()
+            val.push_i64("_id", 1i64)
+            val.push_i64("score", 100i64)
+            resp.push_doc("value", move val)
         } else if req.get_str("update").is_some() {
             resp.push_i32("n", 1i32)
             resp.push_i32("nModified", 1i32)
@@ -191,7 +215,7 @@ priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
     }
 }
 
-test "end-to-end full 10-benchmark suite against loopback mock MongoDB wire server" {
+test "end-to-end full 20-benchmark suite against loopback mock MongoDB wire server" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -205,7 +229,7 @@ test "end-to-end full 10-benchmark suite against loopback mock MongoDB wire serv
         cfg.payload_bytes = 64u64
         cfg.show_progress = false
 
-        // Expected connections: 1 main client + 2 concurrent worker clients = 3 connections
+        // Expected connections: 1 main + 2 read_concurrent + 2 mixed_concurrent = 5 connections
         let rep_res = scope {
             let s1 = fork {
                 let c = std.sys.Net.accept(listener)?
@@ -219,32 +243,132 @@ test "end-to-end full 10-benchmark suite against loopback mock MongoDB wire serv
                 let c = std.sys.Net.accept(listener)?
                 mock_handle_conn(move c)
             }
+            let s4 = fork {
+                let c = std.sys.Net.accept(listener)?
+                mock_handle_conn(move c)
+            }
+            let s5 = fork {
+                let c = std.sys.Net.accept(listener)?
+                mock_handle_conn(move c)
+            }
 
             let r = try dbtest.benchmarks.run_suite(u, cfg)
             if r.is_err() {
                 std.tasks.Task.cancel(move s1)
                 std.tasks.Task.cancel(move s2)
                 std.tasks.Task.cancel(move s3)
+                std.tasks.Task.cancel(move s4)
+                std.tasks.Task.cancel(move s5)
             } else {
                 let _ = std.tasks.Task.join(move s1)
                 let _ = std.tasks.Task.join(move s2)
                 let _ = std.tasks.Task.join(move s3)
+                let _ = std.tasks.Task.join(move s4)
+                let _ = std.tasks.Task.join(move s5)
             }
             r
         }
         let rep = rep_res?
 
         assert rep.all_passed
-        assert rep.results.len() == 10u64
+        assert rep.results.len() == 20u64
         assert rep.server_info.max_wire_version == 21i64
         assert rep.results[0u64].name == "ping_rtt"
-        assert rep.results[2u64].name == "insert_bulk"
-        assert rep.results[8u64].name == "mixed_concurrent"
-        assert rep.results[9u64].name == "delete_single"
+        assert rep.results[3u64].name == "large_doc_insert"
+        assert rep.results[6u64].name == "find_projected"
+        assert rep.results[7u64].name == "find_in_batch"
+        assert rep.results[9u64].name == "cursor_paginate"
+        assert rep.results[10u64].name == "count_distinct"
+        assert rep.results[12u64].name == "update_multi"
+        assert rep.results[13u64].name == "upsert_mixed"
+        assert rep.results[14u64].name == "find_and_modify"
+        assert rep.results[16u64].name == "read_concurrent"
+        assert rep.results[17u64].name == "mixed_concurrent"
+        assert rep.results[19u64].name == "delete_bulk"
 
         // Verify JSON report is well-formed
         let json = dbtest.report.format_json(rep)
         assert json.contains("\"passed\": true")
-        assert json.contains("\"mixed_concurrent\"")
+        assert json.contains("\"cursor_paginate\"")
+        assert json.contains("\"read_concurrent\"")
+        assert json.contains("\"delete_bulk\"")
     }
+}
+
+priv fn mk_bench_res(name: str, ops_s: f64, p50: f64, p99: f64) -> dbtest.stats.BenchResult {
+    dbtest.stats.BenchResult {
+        name: name.clone(),
+        description: "desc",
+        ops: 100u64,
+        docs: 100u64,
+        errors: 0u64,
+        total_ms: 10.0,
+        ops_per_sec: ops_s,
+        docs_per_sec: ops_s,
+        min_ms: p50,
+        mean_ms: p50,
+        p50_ms: p50,
+        p95_ms: p99,
+        p99_ms: p99,
+        max_ms: p99,
+        passed: true,
+        sla_note: "ok",
+    }
+}
+
+test "two-endpoint performance comparison report tallies winners, ties, geomean, and JSON" {
+    let info = dbtest.mongo.ServerInfo {
+        max_wire_version: 21i64,
+        max_bson_size: 16_777_216i64,
+        max_write_batch: 100_000i64,
+        is_writable_primary: true,
+        topology: "standalone",
+    }
+
+    let res_a: Vec<dbtest.stats.BenchResult> = Vec.new()
+    res_a.push(mk_bench_res("find_point", 1000.0, 1.0, 2.0))     // B wins 4.0x
+    res_a.push(mk_bench_res("insert_bulk", 2000.0, 0.5, 1.0))    // A wins (B is 0.5x)
+    res_a.push(mk_bench_res("ping_rtt", 5000.0, 0.2, 0.3))       // tie (1.02x)
+
+    let res_b: Vec<dbtest.stats.BenchResult> = Vec.new()
+    res_b.push(mk_bench_res("find_point", 4000.0, 0.25, 0.5))
+    res_b.push(mk_bench_res("insert_bulk", 1000.0, 1.0, 2.0))
+    res_b.push(mk_bench_res("ping_rtt", 5100.0, 0.19, 0.29))
+
+    let rep_a = dbtest.benchmarks.SuiteReport {
+        target: "mongodb://host-a:27017/perf",
+        database: "perf",
+        collection: "bench",
+        server_info: info.clone(),
+        results: res_a,
+        all_passed: true,
+    }
+    let rep_b = dbtest.benchmarks.SuiteReport {
+        target: "mongodb://host-b:27017/perf",
+        database: "perf",
+        collection: "bench",
+        server_info: info,
+        results: res_b,
+        all_passed: true,
+    }
+
+    let cmp = dbtest.report.build_comparison("mongo", rep_a, "bloodb", rep_b)
+    assert cmp.all_passed
+    assert cmp.rows.len() == 3u64
+    assert cmp.wins_a == 1u64
+    assert cmp.wins_b == 1u64
+    assert cmp.ties == 1u64
+    assert cmp.rows[0u64].winner == "B"
+    assert cmp.rows[1u64].winner == "A"
+    assert cmp.rows[2u64].winner == "tie"
+    // Geomean of (4.0 * 0.5 * 1.02)^(1/3) = (2.04)^(1/3) ~= 1.268
+    assert cmp.geomean_ratio_b_over_a > 1.25 && cmp.geomean_ratio_b_over_a < 1.29
+
+    let json = dbtest.report.format_comparison_json("mongo", rep_a, "bloodb", rep_b)
+    assert json.contains("\"mode\": \"compare\"")
+    assert json.contains("\"label_a\": \"mongo\"")
+    assert json.contains("\"label_b\": \"bloodb\"")
+    assert json.contains("\"geomean_ops_ratio_b_over_a\"")
+    assert json.contains("\"target_a\"")
+    assert json.contains("\"target_b\"")
 }
