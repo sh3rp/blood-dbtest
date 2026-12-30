@@ -263,6 +263,13 @@ pub fn MongoConn.connect(u: dbtest.uri.MongoUri) -> MongoConn needs { std.sys.Ne
     drv_doc.push_str("name", "blood-dbtest")
     drv_doc.push_str("version", "0.1.0")
     client_meta.push_doc("driver", move drv_doc)
+    let os_type = if std.os.macos() { "Darwin" }
+        else if std.os.linux() { "Linux" }
+        else if std.os.windows() { "Windows" }
+        else { "Unix" }
+    let os_doc = dbtest.bson.BsonDoc.new()
+    os_doc.push_str("type", os_type)
+    client_meta.push_doc("os", move os_doc)
     hello.push_doc("client", move client_meta)
 
     let hresp = conn.command("admin", move hello)?

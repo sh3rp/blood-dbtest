@@ -20,6 +20,65 @@ pub fn println(s: str) needs { std.sys.Stdio } {
     print("${s}\n")
 }
 
+pub fn render_progress_bar(done: u64, total: u64, width: u64) -> str {
+    let safe_total = if total == 0u64 { 1u64 } else { total }
+    let clamped = if done > safe_total { safe_total } else { done }
+    let filled = (clamped * width) / safe_total
+    let out = "["
+    let i: u64 = 0u64
+    while i < width {
+        if i < filled {
+            out.push("=")
+        } else if i == filled && clamped < safe_total {
+            out.push(">")
+        } else {
+            out.push(" ")
+        }
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn print_live_progress(
+    bench_idx: u64,
+    bench_total: u64,
+    bench_name: str,
+    op_done: u64,
+    op_total: u64,
+    elapsed_ns: u64
+) needs { std.sys.Stdio } {
+    let bt = if bench_total == 0u64 { 1u64 } else { bench_total }
+    let ot = if op_total == 0u64 { 1u64 } else { op_total }
+    let clamped_op = if op_done > ot { ot } else { op_done }
+    let overall_units = bench_idx * 1000u64 + (clamped_op * 1000u64) / ot
+    let overall_max = bt * 1000u64
+    let pct = (overall_units * 100u64) / overall_max
+    let bar = render_progress_bar(overall_units, overall_max, 24u64)
+
+    let secs = if elapsed_ns == 0u64 { 0.001 } else { elapsed_ns.to_f64() / 1_000_000_000.0 }
+    let rate = clamped_op.to_f64() / secs
+    let cur_num = bench_idx + 1u64
+    let pct_pad = pad_left("${pct}%", 4u64)
+    let name_pad = pad_right(bench_name, 17u64)
+    let rate_str = dbtest.stats.fmt_f1(rate)
+    print("\r\x1b[2K ${CYAN}${BOLD}${bar}${RESET} ${BOLD}${pct_pad}${RESET} | [${cur_num}/${bt}] ${YELLOW}${name_pad}${RESET} ${clamped_op}/${ot} ops ${DIM}(${rate_str} ops/s)${RESET}")
+}
+
+pub fn clear_live_line() needs { std.sys.Stdio } {
+    print("\r\x1b[2K")
+}
+
+pub fn print_bench_done(bench_idx: u64, bench_total: u64, r: dbtest.stats.BenchResult) needs { std.sys.Stdio } {
+    let cur_num = bench_idx + 1u64
+    let mark = if r.passed { "${GREEN}${BOLD}✓${RESET}" } else { "${RED}${BOLD}✗${RESET}" }
+    let name_pad = pad_right(r.name, 17u64)
+    let ops_pad = pad_left("${r.ops} ops", 10u64)
+    let rate_pad = pad_left("${dbtest.stats.fmt_f1(r.ops_per_sec)} ops/s", 16u64)
+    let p99_pad = pad_left("p99=${dbtest.stats.fmt_f2(r.p99_ms)}ms", 14u64)
+    println("\r\x1b[2K ${mark} [${cur_num}/${bench_total}] ${BOLD}${name_pad}${RESET} ${ops_pad}  ${CYAN}${rate_pad}${RESET}  ${DIM}${p99_pad}${RESET}")
+}
+
 priv fn pad_right(s: str, width: u64) -> str {
     let out = s.clone()
     while out.len() < width {

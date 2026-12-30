@@ -22,6 +22,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     dbtest.report.println("  --min-ops F           SLA gate: fail if throughput drops below F ops/sec")
     dbtest.report.println("  --max-p99-ms F        SLA gate: fail if p99 latency exceeds F milliseconds")
     dbtest.report.println("  --json                Output machine-readable JSON report")
+    dbtest.report.println("  --no-progress         Disable live progress status bar")
     dbtest.report.println("  -h, --help            Show this help message")
     dbtest.report.println("")
     dbtest.report.println("${dbtest.report.BOLD}STANDARD BENCHMARKS (10):${dbtest.report.RESET}")
@@ -72,6 +73,9 @@ pub fn main() -> u8 {
                 cfg.keep_data = true
             } else if a == "--json" {
                 cfg.json_output = true
+                cfg.show_progress = false
+            } else if a == "--no-progress" {
+                cfg.show_progress = false
             } else if a == "--ops" || a == "--batch" || a == "--workers" || a == "--payload-bytes" || a == "--suite" || a == "--db" || a == "--collection" || a == "--min-ops" || a == "--max-p99-ms" {
                 if i + 1u64 >= args.len() {
                     dbtest.report.println("${dbtest.report.RED}Missing value for ${a}${dbtest.report.RESET}")

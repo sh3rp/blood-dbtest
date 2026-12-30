@@ -107,6 +107,10 @@ test "latency stats percentiles and SLA threshold verification" {
     assert res.passed
     dbtest.stats.apply_sla(mut res, 50.0, 50.0)
     assert !res.passed
+
+    assert dbtest.report.render_progress_bar(0u64, 10u64, 10u64) == "[>         ]"
+    assert dbtest.report.render_progress_bar(5u64, 10u64, 10u64) == "[=====>    ]"
+    assert dbtest.report.render_progress_bar(10u64, 10u64, 10u64) == "[==========]"
 }
 
 // ---------- In-Process Loopback Mock MongoDB Wire Protocol (OP_MSG) Server ----------
@@ -137,10 +141,25 @@ priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
         let resp = dbtest.bson.BsonDoc.new()
         resp.push_f64("ok", 1.0)
         if req.get_i64("hello").is_some() {
-            resp.push_bool("isWritablePrimary", true)
-            resp.push_i32("maxWireVersion", 21i32)
-            resp.push_i32("maxBsonObjectSize", 16_777_216i32)
-            resp.push_i32("maxWriteBatchSize", 100_000i32)
+            let has_os = match req.get_doc("client") {
+                .Some(cm) => match cm.get_doc("os") {
+                    .Some(os_d) => os_d.get_str("type").is_some(),
+                    .None => false,
+                },
+                .None => true,
+            }
+            if !has_os {
+                let err_resp = dbtest.bson.BsonDoc.new()
+                err_resp.push_f64("ok", 0.0)
+                err_resp.push_i32("code", 183i32)
+                err_resp.push_str("errmsg", "Missing required sub-document 'os' in the client metadata document")
+                resp = err_resp
+            } else {
+                resp.push_bool("isWritablePrimary", true)
+                resp.push_i32("maxWireVersion", 21i32)
+                resp.push_i32("maxBsonObjectSize", 16_777_216i32)
+                resp.push_i32("maxWriteBatchSize", 100_000i32)
+            }
         } else if req.get_str("insert").is_some() {
             let n = (req.get_array_len("documents") ?? 0u64).to_i32()
             resp.push_i32("n", n)
@@ -184,6 +203,7 @@ test "end-to-end full 10-benchmark suite against loopback mock MongoDB wire serv
         cfg.batch_size = 6u64
         cfg.workers = 2u64
         cfg.payload_bytes = 64u64
+        cfg.show_progress = false
 
         // Expected connections: 1 main client + 2 concurrent worker clients = 3 connections
         let rep_res = scope {
